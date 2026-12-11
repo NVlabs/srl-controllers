@@ -1057,6 +1057,7 @@ inline void bind_cartesian_admittance(py::module_& module) {
                 Controller::Storage parsed_storage;
                 static_cast<ControllerOutputStorage&>(parsed_storage) =
                     parse_output_storage(storage.attr("output"));
+                parsed_storage.command_twist = parse_mutable_array(storage.attr("command_twist"));
                 parsed_storage.state = AdmittanceStateStorage{
                     parse_mutable_array(state.attr("pose_offset")),
                     parse_mutable_array(state.attr("twist")),
@@ -1279,6 +1280,39 @@ inline void bind_cartesian_force(py::module_& module) {
           py::arg("feedforward_wrench"),
           py::arg("pose_error"),
           py::arg("dt"),
+          py::arg("context") = py::none())
+      .def(
+          "step_with_authority",
+          [](Binding& binding,
+             py::object external_wrench,
+             py::object desired_wrench,
+             py::object feedforward_wrench,
+             py::object pose_error,
+             py::object dt,
+             py::object authority,
+             py::object context) {
+            const Controller::Inputs inputs{parse_array(external_wrench).view,
+                                            parse_array(desired_wrench).view,
+                                            parse_array(feedforward_wrench).view,
+                                            parse_array(pose_error).view,
+                                            parse_array(dt).view};
+            const ForceAuthorityInputs parsed{
+                parse_optional_array(authority.attr("direction_mask")),
+                parse_optional_array(authority.attr("contact_active")),
+                parse_optional_array(authority.attr("integration_allowed")),
+                parse_optional_array(authority.attr("integral_override")),
+                parse_optional_array(authority.attr("integral_override_mask"))};
+            const auto parsed_context = parse_context(context);
+            invoke("step Cartesian force controller with authority", [&]() {
+              return binding.controller.step_with_authority(inputs, parsed, parsed_context);
+            });
+          },
+          py::arg("external_wrench"),
+          py::arg("desired_wrench"),
+          py::arg("feedforward_wrench"),
+          py::arg("pose_error"),
+          py::arg("dt"),
+          py::arg("authority"),
           py::arg("context") = py::none());
 }
 
@@ -1437,6 +1471,7 @@ inline void bind_unified_force_admittance(py::module_& module) {
              const py::object state = storage.attr("state");
              parsed_storage.state.force = parse_force_state(state.attr("force"));
              parsed_storage.state.admittance = parse_admittance_state(state.attr("admittance"));
+             parsed_storage.command_twist = parse_mutable_array(storage.attr("command_twist"));
              const auto parsed_config = parse_config(config);
              const auto parsed_parameters = parse_parameters(parameters);
              const auto parsed_context = parse_context(context);

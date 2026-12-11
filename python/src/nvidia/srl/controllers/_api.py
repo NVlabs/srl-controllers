@@ -250,7 +250,12 @@ class TorqueFilterParameters:
 
 @dataclass(frozen=True)
 class JointImpedanceParameters:
-    """Joint stiffness matrix and dimensionless damping factors."""
+    """Joint stiffness and modal damping parameters.
+
+    Attributes:
+        damping_factors: Dimensionless ratios in ascending mass-normalized joint frequency.
+            The joint stiffness spectrum must be strictly positive.
+    """
 
     stiffness_matrix: Parameter
     damping_factors: Parameter
@@ -274,7 +279,13 @@ class OperationalSpaceMassParameters:
 
 @dataclass(frozen=True)
 class CartesianImpedanceParameters:
-    """Cartesian stiffness matrix and dimensionless damping factors."""
+    """Cartesian stiffness and modal damping parameters.
+
+    Attributes:
+        damping_factors: Dimensionless ratios in ascending mass-normalized task frequency.
+            For a bimanual task the order spans all twelve modes. Zero-frequency modes
+            contribute zero damping.
+    """
 
     stiffness_matrix: Parameter
     damping_factors: Parameter
@@ -311,6 +322,22 @@ class ForceControllerParameters:
     initial_output: Parameter
     maximum_distance: Parameter
     shaping_distance: Parameter
+
+
+@dataclass(frozen=True)
+class ForceAuthorityInputs:
+    """Optional packed per-tick masks and integral state for direct force control.
+
+    Direction and integration masks are bool [B, 6], and contact is bool [B].
+    Omitted masks enable every element. Supply an integral override [B, 6] in
+    the controller dtype with a bool [B] mask to replace marked rows.
+    """
+
+    direction_mask: Any | None = None
+    contact_active: Any | None = None
+    integration_allowed: Any | None = None
+    integral_override: Any | None = None
+    integral_override_mask: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -357,7 +384,11 @@ class CartesianUnifiedForceAdmittanceParameters:
 
 @dataclass(frozen=True)
 class CartesianUnifiedForceImpedanceParameters:
-    """Cartesian impedance parameters combined with typed force-loop parameters."""
+    """Cartesian impedance parameters combined with typed force-loop parameters.
+
+    Attributes:
+        damping_factors: Dimensionless ratios in ascending mass-normalized Cartesian frequency.
+    """
 
     stiffness_matrix: Parameter
     damping_factors: Parameter
@@ -366,7 +397,12 @@ class CartesianUnifiedForceImpedanceParameters:
 
 @dataclass(frozen=True)
 class VariableCartesianImpedanceParameters:
-    """Variable-stiffness bounds, rates, and damping factors."""
+    """Variable-stiffness bounds, rates, and modal damping parameters.
+
+    Attributes:
+        damping_factors: Dimensionless ratios in ascending mass-normalized Cartesian frequency
+            for the current stiffness.
+    """
 
     initial_stiffness_matrix: Parameter
     maximum_stiffness: Parameter
@@ -405,7 +441,11 @@ class InertialState:
 
 @dataclass(frozen=True)
 class AdmittanceState:
-    """Cartesian pose/twist integrator state in the configured frame."""
+    """Relative TCP displacement, principal rotation vector and virtual endpoint twist.
+
+    Pose uses metres and radians. Twist is TCP linear velocity in m/s followed by
+    spatial angular velocity in rad/s. Both use the configured task axes.
+    """
 
     pose_offset: Any
     twist: Any
@@ -453,10 +493,11 @@ class CartesianImpedanceStorage:
 
 @dataclass(frozen=True)
 class CartesianAdmittanceStorage:
-    """Caller-owned Cartesian admittance output, state, status, and safety memory."""
+    """Caller-owned state, outputs and required zero-initialized command_twist array."""
 
     output: OutputStorage
     state: AdmittanceState
+    command_twist: Any
 
 
 @dataclass(frozen=True)
@@ -504,10 +545,11 @@ class UnifiedForceAdmittanceState:
 
 @dataclass(frozen=True)
 class CartesianUnifiedForceAdmittanceStorage:
-    """Caller-owned output and fused force/admittance state."""
+    """Caller-owned fused state, outputs and required zero-initialized command_twist array."""
 
     output: OutputStorage
     state: UnifiedForceAdmittanceState
+    command_twist: Any
 
 
 @dataclass(frozen=True)
@@ -1254,7 +1296,11 @@ class BimanualTaskKinematics:
 
 
 class CartesianAdmittancePoseController(_ControllerCommand):
-    """Cartesian admittance controller in an explicit Cartesian frame."""
+    """Integrate relative TCP displacement and left SO(3) increments in task axes.
+
+    Prepare preserves seeds. If either history flag is clear, the next valid step
+    primes both histories with zero command twist. Masked reset restores relative identity.
+    """
 
     @staticmethod
     def requirements(config: ControllerConfig) -> Any:
@@ -1275,6 +1321,7 @@ class CartesianAdmittancePoseController(_ControllerCommand):
         _require_cartesian_frame(config, "Cartesian admittance")
         _require_parameters(parameters, CartesianAdmittanceParameters)
         super().__init__(config, storage.output, 6)
+        _validate_array(storage.command_twist, config, (config.batch_size, 6), "command_twist")
         self.storage = storage
         batch = config.batch_size
         for name in (
@@ -1308,8 +1355,8 @@ class CartesianAdmittancePoseController(_ControllerCommand):
 
     @property
     def twist(self) -> Any:
-        """Caller-owned Cartesian twist populated by step."""
-        return self.storage.state.twist
+        """TCP linear and spatial angular motion over the accepted interval, in task axes."""
+        return self.storage.command_twist
 
     def reset(self, reset_mask: Any | None = None, context: ExecutionContext | None = None) -> None:
         """Reset selected batch rows, or every row when no mask is supplied."""
@@ -1445,9 +1492,30 @@ class CartesianForceController(_ControllerCommand):
         dt: Any,
         context: ExecutionContext | None = None,
     ) -> None:
-        """Compute force-feedback wrench into caller-owned output storage."""
+        """Compute the force regulator with integration independent of output authority."""
         self._controller.step(
             external_wrench, desired_wrench, feedforward_wrench, pose_error, dt, context
+        )
+
+    def step_with_authority(
+        self,
+        external_wrench: Any,
+        desired_wrench: Any,
+        feedforward_wrench: Any,
+        pose_error: Any,
+        dt: Any,
+        authority: ForceAuthorityInputs,
+        context: ExecutionContext | None = None,
+    ) -> None:
+        """Compute a shaped and selected wrench with gated or replaced integral state.
+
+        Reset all rows before the first authority tick and before switching step methods.
+        Supply authority on the configured device. Limits observed after this call can
+        inform the next call. Keep all borrowed CUDA buffers live through stream completion.
+        """
+        _require_parameters(authority, ForceAuthorityInputs)
+        self._controller.step_with_authority(
+            external_wrench, desired_wrench, feedforward_wrench, pose_error, dt, authority, context
         )
 
 
@@ -1554,7 +1622,11 @@ class StaticCartesianImpedanceController(_ControllerCommand):
 
 
 class CartesianUnifiedForceAdmittanceController(_ControllerCommand):
-    """Fused force-error PID and Cartesian admittance controller."""
+    """Fuse force-error PID and relative TCP/SO(3) integration in task axes.
+
+    Prepare preserves seeds and the first valid step advances the pose. Masked
+    reset restores relative identity and clears the selected integration and PID histories.
+    """
 
     @staticmethod
     def requirements(config: ControllerConfig) -> Any:
@@ -1575,6 +1647,7 @@ class CartesianUnifiedForceAdmittanceController(_ControllerCommand):
         _require_cartesian_frame(config, "unified force/admittance controller")
         _require_parameters(parameters, CartesianUnifiedForceAdmittanceParameters)
         super().__init__(config, storage.output, 6)
+        _validate_array(storage.command_twist, config, (config.batch_size, 6), "command_twist")
         self.storage = storage
         _validate_force_state(config, storage.state.force)
         batch = config.batch_size
@@ -1601,8 +1674,8 @@ class CartesianUnifiedForceAdmittanceController(_ControllerCommand):
 
     @property
     def twist(self) -> Any:
-        """Integrated commanded Cartesian twist."""
-        return self.storage.state.admittance.twist
+        """TCP linear and spatial angular motion over the accepted interval, in task axes."""
+        return self.storage.command_twist
 
     @property
     def pose_offset(self) -> Any:
@@ -2341,6 +2414,7 @@ __all__ = [
     "DType",
     "Device",
     "ExecutionContext",
+    "ForceAuthorityInputs",
     "ForceControllerParameters",
     "ForceControllerState",
     "ForceErrorPidParameters",

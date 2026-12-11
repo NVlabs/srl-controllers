@@ -11,6 +11,8 @@
 #include <limits>
 #include <utility>
 
+#include "nvidia/srl/controllers/equations.hpp"
+
 #include "tensor/common.hpp"
 #ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
 #include "tensor/high_level_controllers_cuda.hpp"
@@ -331,6 +333,7 @@ Result step_unified_cpu(const TensorView& desired,
                         const StatusView parameter_status,
                         StateView& state,
                         const MutableTensorView& acceleration,
+                        const MutableTensorView& command_twist,
                         const MutableStatusView status) noexcept {
   const std::size_t num_envs = static_cast<std::size_t>(desired.shape[0]);
   for (const TensorView& signal : {desired, external, feedforward}) {
@@ -379,11 +382,20 @@ Result step_unified_cpu(const TensorView& desired,
     if (!std::isfinite(step_dt) || step_dt <= Scalar{0})
       flags |= status_bit(StatusFlag::kInvalidDt);
     const Scalar integration_dt = flags == 0U ? step_dt : Scalar{1};
-    Scalar error[6]{}, integral[6]{}, drive[6]{}, candidate_twist[6]{}, candidate_pose[6]{};
+    Scalar error[6]{}, integral[6]{}, candidate_twist[6]{}, candidate_pose[6]{};
     Scalar mass[6][6]{}, rhs[6]{}, candidate_acceleration[6]{};
     const auto* diff_init =
         static_cast<const std::uint8_t*>(differentiator_initialized->values.data);
     const auto* int_init = static_cast<const std::uint8_t*>(integrator_initialized->values.data);
+    namespace geometry = equations::admittance_detail;
+    Scalar start[6]{}, canonical[6]{}, endpoint[6]{}, limits[6]{}, command[6]{};
+    geometry::Quaternion<Scalar> orientation;
+    for (std::size_t dim = 0; dim < kDim; ++dim) {
+      start[dim] = internal::read_matrix_value<Scalar>(pose->values, env, dim);
+      endpoint[dim] = internal::read_matrix_value<Scalar>(twist->values, env, dim);
+    }
+    if (!geometry::decode_pose(start, canonical, &orientation) || !geometry::all_finite(endpoint))
+      flags |= status_bit(StatusFlag::kNonFiniteInput);
     for (std::size_t dim = 0; dim < kDim; ++dim) {
       const Scalar desired_value = internal::read_matrix_value<Scalar>(desired, env, dim);
       const Scalar external_value = internal::read_matrix_value<Scalar>(external, env, dim);
@@ -413,58 +425,76 @@ Result step_unified_cpu(const TensorView& desired,
                                               -std::numeric_limits<Scalar>::infinity());
       const Scalar high =
           motion_limit<Scalar>(find_parameter(parameters, kIntegralUpper), env, dim);
-      integral[dim] = std::clamp(
-          old_integral + Scalar{0.5} * integration_dt * (previous_integrand + error[dim]),
-          low,
-          high);
-      drive[dim] =
+      const Scalar next_integral =
+          old_integral + integration_dt * geometry::mean(previous_integrand, error[dim]);
+      if (!std::isfinite(raw_error) || !std::isfinite(derivative) || !std::isfinite(next_integral))
+        flags |= status_bit(StatusFlag::kNonFiniteInput);
+      integral[dim] = equations::clamp_value(next_integral, low, high).value;
+      rhs[dim] =
           vector_parameter<Scalar>(find_parameter(parameters, kKp), env, dim) * error[dim] +
           vector_parameter<Scalar>(find_parameter(parameters, kKd), env, dim) * derivative +
           vector_parameter<Scalar>(find_parameter(parameters, kKi), env, dim) * integral[dim] + ff;
-      rhs[dim] = drive[dim];
       for (std::size_t col = 0; col < kDim; ++col) {
         mass[dim][col] =
             matrix_parameter<Scalar>(find_parameter(parameters, kMassMatrix), env, dim, col);
         rhs[dim] -=
             matrix_parameter<Scalar>(find_parameter(parameters, kStiffnessMatrix), env, dim, col) *
-                internal::read_matrix_value<Scalar>(pose->values, env, col) +
+                canonical[col] +
             matrix_parameter<Scalar>(find_parameter(parameters, kDampingMatrix), env, dim, col) *
-                internal::read_matrix_value<Scalar>(twist->values, env, col);
+                endpoint[col];
       }
     }
-    if (flags == 0U && !solve6(mass, rhs, candidate_acceleration))
-      flags |= status_bit(StatusFlag::kInvalidInput);
-    for (std::size_t dim = 0; dim < kDim && (flags & ~status_bit(StatusFlag::kSaturation)) == 0U;
-         ++dim) {
-      const Scalar acceleration_limit =
-          std::abs(motion_limit<Scalar>(find_parameter(parameters, kAccelerationLimit), env, dim));
-      const Scalar twist_limit =
-          std::abs(motion_limit<Scalar>(find_parameter(parameters, kTwistLimit), env, dim));
-      const Scalar pose_limit =
-          std::abs(motion_limit<Scalar>(find_parameter(parameters, kPoseLimit), env, dim));
-      const Scalar unclamped_acceleration = candidate_acceleration[dim];
-      candidate_acceleration[dim] =
-          std::clamp(unclamped_acceleration, -acceleration_limit, acceleration_limit);
-      const Scalar old_twist = internal::read_matrix_value<Scalar>(twist->values, env, dim);
-      candidate_twist[dim] = std::clamp(
-          old_twist + candidate_acceleration[dim] * integration_dt, -twist_limit, twist_limit);
-      const Scalar old_pose = internal::read_matrix_value<Scalar>(pose->values, env, dim);
-      candidate_pose[dim] =
-          std::clamp(old_pose + Scalar{0.5} * integration_dt * (old_twist + candidate_twist[dim]),
-                     -pose_limit,
-                     pose_limit);
-      if (candidate_acceleration[dim] != unclamped_acceleration ||
-          std::abs(candidate_twist[dim]) == twist_limit ||
-          std::abs(candidate_pose[dim]) == pose_limit)
-        flags |= status_bit(StatusFlag::kSaturation);
+    if (!geometry::all_finite(rhs)) flags |= status_bit(StatusFlag::kNonFiniteInput);
+    if ((flags & ~status_bit(StatusFlag::kSaturation)) == 0U) {
+      if (!solve6(mass, rhs, candidate_acceleration)) {
+        flags |= status_bit(StatusFlag::kInvalidInput);
+      } else {
+        bool saturated = false;
+        for (std::size_t dim = 0; dim < kDim; ++dim) {
+          const Scalar acceleration_limit = std::abs(
+              motion_limit<Scalar>(find_parameter(parameters, kAccelerationLimit), env, dim));
+          const Scalar twist_limit =
+              std::abs(motion_limit<Scalar>(find_parameter(parameters, kTwistLimit), env, dim));
+          limits[dim] =
+              std::abs(motion_limit<Scalar>(find_parameter(parameters, kPoseLimit), env, dim));
+          const auto bounded_acceleration = equations::clamp_value(
+              candidate_acceleration[dim], -acceleration_limit, acceleration_limit);
+          candidate_acceleration[dim] = bounded_acceleration.value;
+          const Scalar next = endpoint[dim] + candidate_acceleration[dim] * integration_dt;
+          if (!std::isfinite(next)) {
+            flags |= status_bit(StatusFlag::kNonFiniteInput);
+            break;
+          }
+          candidate_twist[dim] = equations::clamp_value(next, -twist_limit, twist_limit).value;
+          saturated |= bounded_acceleration.saturated ||
+                       equations::absolute_value(candidate_twist[dim]) == twist_limit;
+        }
+        if ((flags & ~status_bit(StatusFlag::kSaturation)) == 0U &&
+            !geometry::advance_pose(start,
+                                    canonical,
+                                    orientation,
+                                    endpoint,
+                                    candidate_twist,
+                                    integration_dt,
+                                    limits,
+                                    true,
+                                    candidate_pose,
+                                    command,
+                                    &saturated))
+          flags |= status_bit(StatusFlag::kNonFiniteInput);
+        if (saturated) flags |= status_bit(StatusFlag::kSaturation);
+      }
     }
     if ((flags & ~(status_bit(StatusFlag::kSaturation))) != 0U) {
       flags |= status_bit(StatusFlag::kSafeMode);
-      for (std::size_t dim = 0; dim < kDim; ++dim)
+      for (std::size_t dim = 0; dim < kDim; ++dim) {
         internal::write_matrix_value(acceleration, env, dim, Scalar{0});
+        internal::write_matrix_value(command_twist, env, dim, Scalar{0});
+      }
     } else {
       for (std::size_t dim = 0; dim < kDim; ++dim) {
         internal::write_matrix_value(acceleration, env, dim, candidate_acceleration[dim]);
+        internal::write_matrix_value(command_twist, env, dim, command[dim]);
         internal::write_matrix_value(previous_error->values, env, dim, error[dim]);
         internal::write_matrix_value(integrator_previous_error->values, env, dim, error[dim]);
         internal::write_matrix_value(integrated_error->values, env, dim, integral[dim]);
@@ -577,10 +607,11 @@ Result apply_unified_force_admittance_parameters(const ParameterSetView& paramet
 Result reset_unified_force_admittance(const std::size_t num_envs,
                                       StateView& state,
                                       const TensorView& reset_mask,
+                                      const MutableTensorView& command_twist,
                                       const MutableStatusView status) {
 #ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
   if (status.device == Device::kCuda)
-    return reset_unified_force_admittance_cuda(num_envs, state, reset_mask, status);
+    return reset_unified_force_admittance_cuda(num_envs, state, reset_mask, command_twist, status);
 #endif
   Result result = internal::validate_status_view(status, num_envs);
   if (!result.ok()) return result;
@@ -590,6 +621,12 @@ Result reset_unified_force_admittance(const std::size_t num_envs,
     const bool reset = internal::reset_mask_value(reset_mask, env);
     status.flags[env] = reset ? status_bit(StatusFlag::kResetApplied) : 0U;
     if (!reset) continue;
+    for (std::size_t dim = 0; dim < kDim; ++dim) {
+      if (command_twist.dtype == DType::kFloat32)
+        internal::write_matrix_value(command_twist, env, dim, 0.0F);
+      else
+        internal::write_matrix_value(command_twist, env, dim, 0.0);
+    }
     for (std::size_t entry_index = 0; entry_index < state.entry_count; ++entry_index) {
       MutableTensorView view = state.entries[entry_index].values;
       if (view.dtype == DType::kBool) {
@@ -616,6 +653,7 @@ Result step_unified_force_admittance(const TensorView& desired_wrench,
                                      const StatusView parameter_status,
                                      StateView& state,
                                      const MutableTensorView& commanded_acceleration,
+                                     const MutableTensorView& command_twist,
                                      const MutableStatusView status) {
 #ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
   if (desired_wrench.device == Device::kCuda)
@@ -627,6 +665,7 @@ Result step_unified_force_admittance(const TensorView& desired_wrench,
                                               parameter_status,
                                               state,
                                               commanded_acceleration,
+                                              command_twist,
                                               status);
 #endif
   return desired_wrench.dtype == DType::kFloat32 ? step_unified_cpu<float>(desired_wrench,
@@ -637,6 +676,7 @@ Result step_unified_force_admittance(const TensorView& desired_wrench,
                                                                            parameter_status,
                                                                            state,
                                                                            commanded_acceleration,
+                                                                           command_twist,
                                                                            status)
                                                  : step_unified_cpu<double>(desired_wrench,
                                                                             external_wrench,
@@ -646,6 +686,7 @@ Result step_unified_force_admittance(const TensorView& desired_wrench,
                                                                             parameter_status,
                                                                             state,
                                                                             commanded_acceleration,
+                                                                            command_twist,
                                                                             status);
 }
 

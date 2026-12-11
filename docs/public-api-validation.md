@@ -1,5 +1,42 @@
 # Public API implementation validation
 
+## Modal damping correction, 2026-11-23
+
+Issue #6 was validated on the uncommitted candidate based on
+`4bb6010791c5069e62a91f523f545fcaa9b54864`, with worktree digest
+`1312dccd4de5a98df897e5192b46e1e84ea17ea95e1c74c9f165b7a3500a16a4`.
+The toolchain was Python 3.12, GCC 13.3.0, CMake 3.28.3 and CUDA 13.1.80;
+GPU execution used an RTX 4090 (SM89) with driver 580.178.04. The SM89 build
+explicitly disabled the SM110 tuning-profile requirement. A validation-only
+compiler launcher passed host warning flags through `-Xcompiler`.
+
+| Check | Result |
+|---|---|
+| Native CPU / SM89 suites | 146 / 156 passed |
+| Fresh installed CPU / CUDA wheels | 605 / 1,081 passed |
+| Modal matrix coverage | 12 interfaces, both dtypes, shared/per-batch gains, batches 1/16/256 |
+| SM89 dispatch probes | 112 automatic generic, 112 forced generic, 266 forced optimized executions |
+| Full GPU timing comparison | 576 cases per build; median case change -0.17%, range -4.17% to +1.38% |
+| SM110 profile | Compiled and linked; matching-device runtime not run |
+
+The controller retained exit `3`: three style-check failures and the unrun SM110
+check remained in its report. Separate matched-base diagnosis reproduced the
+unchanged shared verifier's style failures and identified a Flake8 command-line
+override that replaced configured generator exemptions. All seven changed Python
+files passed configured Black, isort and Flake8 checks. A diagnostic Black run
+also hit the inherited temporary-directory socket-path limit; the same check
+passed with a short owned temporary directory. Original failed receipts remain.
+
+The owner waived hardware qualification for MR publication on 2026-11-24.
+SM110 runtime coverage remains unverified; the waiver does not claim a passing
+hardware result. No physical robot or hard-real-time qualification was performed.
+
+Local evidence is retained under
+`~/.local/state/codex-loop-engineering/controllers/20261122T070902.459070Z-632215/validation/retest-attempt-2`
+and `/tmp/controllers-issue6-style-diagnosis.8c6m9h5l/diagnosis.json`.
+The original controller report and source identities are preserved; this
+publication record was added after those measurements.
+
 ## Non-functional UR Isaac impedance companions
 
 **Current status, 2026-10-01: non-functional.** This applies to
@@ -523,3 +560,213 @@ build or runtime-wheel pass is claimed. CUDA, hardware and other platform packag
 not tested for this licensing-only change. Evidence is retained in the private release
 workspace under `controllers-license-20220322-20261029`. No new security scan, human
 attestation, upstream approval, push or publication is established by these checks.
+
+
+## Issue #7 factorization damping implementation handoff
+
+Candidate: uncommitted issue-specific changes on `ljohannsmeie/fix-issue-7`, based on
+`4bb6010791c5069e62a91f523f545fcaa9b54864`. Historical results above do not qualify this
+candidate. The [factorization policy](public-controller-api.md#factorization-damping-admission)
+rejects numerically indefinite derived damping through the existing row-local safety path.
+
+Native public-API regressions cover float32/float64, shared/per-batch factors, CPU and
+CUDA caller-stream graph replay, the supplied counterexample, accepted noncommuting and
+commuting inputs, zero/rank-deficient damping, rounded tolerance boundaries and safety
+history. Python regressions reconstruct the output matrix through basis velocity errors,
+check its independent spectrum and stationary-reference power, and exercise status,
+parameter faults, hold expiration, recovery and selective reset.
+
+This is an **implementation-only handoff**, not a validation result. Canonical public-block
+generation and scoped formatting were performed; Python syntax and diff whitespace were
+inspected. Full generator/lint checks, native CPU/CUDA builds and tests, allocation checks,
+relocated package consumers and isolated installed-wheel validation are `not_run` in this
+phase and belong to the dedicated test phase. Aggregate validation is **incomplete** with
+a `verification_gap` until the required checks execute. Actual CUDA availability has not
+been re-probed; prior environment discovery reported no `nvcc` on PATH and an inaccessible
+driver. CPU results cannot establish CUDA agreement or physical qualification.
+
+Implementation artifacts (base identity, changed-file hashes, patch, formatter commands,
+versions and static-inspection exits) are retained in
+`/tmp/controllers-issue7-implementation-6wlnketv`.
+No commit, publication, remote job or physical-hardware action was performed.
+
+## Issue #7 retained Test-phase results and repair handoff
+
+The subsequent Test phase ran against base
+`4bb6010791c5069e62a91f523f545fcaa9b54864` on `ljohannsmeie/fix-issue-7`, including
+the uncommitted implementation above. Its candidate digest was
+`b8b54bea4d0cf7b06cba31598267b6b6b1609752373a43860110ac99db5d3ffb`; the SHA-256 of
+its complete `candidate-files.json` manifest was
+`0d6b3ab9895d3530fc888fdc5b8e2e33b7d3b784a9e2c8a083373f075de68451`.
+These results describe that tested candidate, before the repairs below.
+
+The environment was Linux x86_64, GCC 13.3.0, Python 3.12.3 and CUDA 13.1.80, with
+actual execution on an RTX 4090 (SM89), NVIDIA driver 580.178.04. Disposable tooling
+included Black 26.5.1, isort 8.0.1, mypy 2.3.1, pytest 9.1.1, build 1.5.0 and
+pybind11 3.1.0. Full dependency versions are retained with the command receipts.
+Native builds, installations, source copies and separate installed-wheel consumer
+environments were under `/tmp/controllers-issue7-test-0y5cncl7`.
+
+| Executed suite | Passed | Factorization cases | Failed / skipped |
+|---|---:|---:|---:|
+| Native CPU | 77 | 12 | 0 / 0 |
+| Native CUDA, supplemental build flags | 85 | 14 | 0 / 0 |
+| Installed CPU wheel | 531 | 92 | 0 / 0 |
+| Installed CUDA wheel, supplemental build flags | 931 | 184 | 0 / 0 |
+| Supplemental CPU package fixtures | 11 | 0 | 0 / 0 |
+| Supplemental CUDA package fixtures | 11 | 0 | 0 / 0 |
+
+Of the CUDA-wheel factorization cases, 92 executed on CUDA. Native tests included
+caller-stream graph replay and CPU/CUDA status, output and history comparisons.
+Installed package, extension and loaded controller library provenance resolved
+inside each fresh consumer environment. All 327 manifested files in the checkout
+and both source copies, plus existing Python environments, passed integrity checks.
+
+The aggregate Test result was nevertheless **failed**. Required equation-generator
+freshness failed on a missing blank line after the generated Python module docstring;
+generator mypy failed on an unannotated accumulator. The default CUDA Release build
+with `WERROR=ON` failed because bare `-Werror` reached nvcc. Subsequent native and
+wheel builds with compiler-specific warning options still failed at the existing
+`energy_tank_step` constexpr epsilon call. Passing CUDA suites used `WERROR=OFF`,
+`CMAKE_CXX_FLAGS=-Werror` and
+`CMAKE_CUDA_FLAGS=--Werror=all-warnings -Xcompiler=-Werror --expt-relaxed-constexpr`,
+with `CMAKE_CUDA_ARCHITECTURES=89-real` and
+`NVIDIASRLCONTROLLERS_CUDA_REQUIRE_TUNING_PROFILE=OFF`. Those supplemental builds
+did not recover the original required build scopes.
+
+An initial configuration-discovery harness also failed on a nonexistent
+`cmake/modules/NvGitDescribe.cmake`; the actual helper is `NvGetVersion.cmake`.
+The subsequent narrower inspection did not recover that complete discovery scope.
+Only the integrity-auditor failure was formally recovered: the corrected helper
+excluded its own in-progress receipt while preserving the original checks.
+
+Retained evidence is in `/tmp/controllers-issue7-test-0y5cncl7`: `validation-manifest.json`,
+`candidate-files.json`, native/wheel/fixture JUnit reports, `wheels-cpu/`, `wheels-cuda/`
+and `specs/` command receipts and logs. The manifest records both wheel SHA-256 values.
+The formal report is `validation/test-report.json` under controller run
+`/home/ljohannsmeie/.local/state/codex-loop-engineering/cw-56a742bc9458449e9a6b2409d1b4dc8f/20261122T070708.625422Z-611230`.
+Historical failed attempts remain evidence; no passing result has been reassigned
+to a later candidate.
+
+Repair Attempt 1 adds the generator accumulator annotation, canonically regenerates
+the Python equations module, routes nvcc host warning options through `-Xcompiler`
+and device warnings through `--Werror=all-warnings`, and extends the existing
+source-specific `--expt-relaxed-constexpr` option to `tensor/energy_tank_cuda.cu`.
+The damping policy and energy-tank equation/tolerance are unchanged. This appended
+record is also a documentation delta from the tested candidate. Repair snapshots,
+commands and checks are retained in `/tmp/controllers-issue7-repair1-fjldbsz_`;
+`candidate-after.json` and `repair-summary.json` identify the repaired candidate.
+Repair-local checks passed both canonical generators, generator mypy, scoped
+Black/isort/Flake8, diff whitespace and corrected configuration discovery. An
+isolated CUDA Release shared-library build passed with `WERROR=ON` and no global
+warning/constexpr overrides; generated commands retained C/C++ warning errors and
+nvcc host/device warning errors. No runtime or installed-package suites were rerun
+in this repair phase. This paragraph is a documentation-only delta from that build.
+Formal retesting of required static checks, default CPU/CUDA builds, installed
+packages and source/environment integrity is **pending**. Repair-local checks do
+not replace that report or qualify the repaired candidate. No publication, remote
+job, privileged operation or physical robot validation is claimed.
+
+## Franka force/impedance wrench origin, issue #9
+
+Implementation candidate on `ljohannsmeie/fix-issue-9` at base
+`5481d810e67c9b089576dbf4904bd579a425a128`. The added hardware-free regressions cover displaced
+and coincident stiffness origins, non-finite inputs and overflow, and power and joint torque
+invariance. The displaced-origin fixture specifies a 1 N·m moment from a 10 N force and a 0.1 m
+lever arm.
+
+The implementation-phase source contract passed with CMake 3.28.3 for all three callback
+variants. Changed C++ lines passed clang-format 18.1.3 and cpplint 2.0.2. The license
+checker and its self-test passed with Python 3.12.3. The candidate identity, commands and logs
+are retained in `/tmp/controllers-issue9.GcPEp9Pj/`.
+
+All four wrench-related source hashes matched at the initial validation checkpoint. The full
+audit failed on two pre-existing mismatches for `examples/franka/CMakeLists.txt` and
+`examples/ur/CMakeLists.txt`, also present at the issue base. After review of the vendor-notice
+installation changes in `7841ecc`, the follow-up refreshes those two hashes against the exact
+files at the issue base.
+
+The dedicated test phase covers GTest execution, SDK compilation and linkage, and the
+candidate-native Python profile and documentation audits. Hardware and simulator runs were
+outside the implementation phase.
+
+## Issue #8 wrench conventions
+
+This record describes validation of the original #8 patch before the rebase
+onto the Franka wrench-origin change.
+
+The checkout started clean at `5481d810e67c9b089576dbf4904bd579a425a128` on
+`ljohannsmeie/fix-issue-8`. The historical synthetic reproduction applies to
+`4bb6010791c5069e62a91f523f545fcaa9b54864`.
+
+Retest Attempt 2 used the uncommitted patch with SHA-256
+`984200cf74366a88338e827c17e5c420692a9467da9c122b5f9ff26cb76315fe`.
+The public header matched the base's non-comment tokens and preprocessor
+directives. The generators, six native CTests, 22 Franka and 14 Rizon helper
+tests, both documentation checks, and 694 installed CPU-wheel tests passed.
+The profile suite passed five behavior cases and failed the source-hash audit
+on both the candidate and the clean base. Its original report, command logs,
+and version receipts are under
+`~/.local/state/codex-loop-engineering/controllers/20261210T221322.335188Z-232294/`.
+
+The follow-up documents the passing Rizon plain-admittance fixture and
+refreshes only the two audit hashes affected by the vendor-notice installation
+rules in `7841ecc9b5ca18131ea0a320ebb1badbb493a29a`. The two audited CMake files
+match the base byte for byte. The hash fixture is read by tests and included in
+the guides. The example and controller executables use the same source as
+Retest Attempt 2. Final validation evidence is in `/tmp/controllers-issue8-final.bnw03b/`.
+Physical vendor sign verification, simulator execution, and CUDA execution are
+outside this hardware-free qualification.
+
+## Finite-rotation Cartesian admittance, issue #10
+
+The Test phase evaluated `ljohannsmeie/fix-issue-10` at base
+`4c196305fd63a436b8739b793eefe21fcbae9a00` with worktree digest
+`2bab9a90cede0d2326c2057d5a507b85cfc2abf09a82838c3e3474f8b54034e1`.
+The [retained validation manifest][issue-10-validation-manifest] records the
+candidate inventory and integrity checks, command receipts, dependency versions,
+wheel hashes, and JUnit reports for this local run.
+
+| Check | Outcome for the tested candidate |
+|---|---|
+| Native CPU Release | Built successfully. 158 of 160 tests passed. |
+| Native CUDA Release | The CUDA 13.1.80 SM89 build succeeded with the tuning-profile requirement disabled. Device tests ran on an RTX 4090 with driver 580.196.07. The suite passed 169 of 171 tests. |
+| Installed CPython 3.12 CPU wheel | 711 passed. Two CUDA-only cases skipped. |
+| Installed CPython 3.12 CUDA wheel | All 1,293 passed, including 582 verified CUDA device cases. |
+| Relocated C++ consumers | CPU and CUDA package consumers passed, including execution of the SM89 consumer. |
+| Doxygen | Documentation build passed. |
+| Offline examples and parity | The example source contract and both native Franka oracles passed. All 45 offline Python checks passed, including the FR3 and Panda/FER trace comparisons, the IsaacLab adapter with CPU Torch, and documentation checks. |
+
+The formal aggregate was **failed**. Both native suites failed the standalone
+admittance lifecycle fixture and the caller-owned requirements fixture. A retry
+with `TMPDIR=/tmp` resolved the initial Black environment failure. Example
+coverage consisted of source checks and hardware-free execution. Vendor SDK
+builds and physical robot runs were outside this validation.
+
+Repair Attempt 1 updates the two native fixtures for the separate command twist
+buffer and adds this record.
+
+### Retest Attempt 1
+
+The retest evaluated the repaired worktree on the same branch and base with digest
+`080827f20c480ed92936709ce2da0138ace7f1a1a6a2e7b3ca2cfdebc792237e`.
+All 45 recorded commands passed. The [retained retest manifest][issue-10-retest-manifest]
+records candidate integrity before and after testing, command receipts, tool and
+dependency versions, wheel hashes, and JUnit reports.
+
+| Check | Outcome for the retested worktree |
+|---|---|
+| Native CPU Release | Build passed. All 160 tests passed. |
+| Native CUDA Release | The CUDA 13.1.80 SM89 build passed with the tuning-profile requirement disabled. All 171 tests passed on an RTX 4090 with driver 580.196.07. |
+| Relocated C++ consumers | The CPU and CUDA consumers built and ran against the relocated installations. |
+| Installed CPython 3.12 CPU wheel | 711 passed. Two CUDA-only cases skipped. |
+| Installed CPython 3.12 CUDA wheel | All 1,293 passed, including 582 verified CUDA device cases with the required graph modes. |
+| Doxygen and static checks | The Doxygen build, `make check`, changed-range clang-format, and scoped Black, isort, and Flake8 checks passed. |
+| Offline examples and parity | The example source contract and both native Franka oracles passed. All 45 offline Python checks passed, including the FR3 and Panda/FER trace comparisons, IsaacLab adapter checks with CPU Torch, and documentation checks. |
+
+Vendor SDK builds and physical robot runs were outside the retest scope.
+Validation of a clean committed candidate remains pending. Repeat applicable
+checks through the issue wrapper if the candidate identity or package inputs change.
+
+[issue-10-validation-manifest]: file:///home/ljohannsmeie/.local/state/codex-loop-engineering/cw-56a742bc9458449e9a6b2409d1b4dc8f/20261211T050942.818379Z-2941383/validation/validation-manifest.json
+[issue-10-retest-manifest]: file:///home/ljohannsmeie/.local/state/codex-loop-engineering/cw-56a742bc9458449e9a6b2409d1b4dc8f/20261211T050942.818379Z-2941383/validation/retest-attempt-1/validation-manifest.json

@@ -3,6 +3,10 @@
 
 ## Unreleased
 
+- Apply double-diagonalization damping ratios to ascending mass-normalized modes
+  on CPU and CUDA. See the [modal damping migration guide](docs/public-controller-api.md#modal-damping-ratios)
+  for previously tuned unequal ratios.
+
 - Apply the NVIDIA License dated 22 March 2022 to NVIDIA-owned source, with retained
   Apache-2.0 and BSD-3-Clause material, packaged license texts, and matching generated
   headers and metadata. Refresh the active source-integrity hashes for verified license-comment

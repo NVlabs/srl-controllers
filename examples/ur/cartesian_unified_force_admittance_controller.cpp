@@ -325,6 +325,7 @@ int nvidia::srl::controllers::examples::ur::run_unified_force_admittance_example
   std::array<double, kCartesianDim> commanded_acceleration{};
   std::array<double, kCartesianDim> pose_offset{};
   std::array<double, kCartesianDim> twist{};
+  std::array<double, kCartesianDim> command_twist{};
   std::array<double, kCartesianDim> pose_previous_signal{};
   std::array<double, kCartesianDim> twist_previous_signal{};
   std::array<std::uint8_t, 1> pose_integrator_initialized{};
@@ -408,7 +409,8 @@ int nvidia::srl::controllers::examples::ur::run_unified_force_admittance_example
         controllers::write_view(pose_previous_signal, controllers::Device::kCpu, 1, kCartesianDim),
         controllers::write_view(twist_previous_signal, controllers::Device::kCpu, 1, kCartesianDim),
         controllers::write_view(pose_integrator_initialized, controllers::Device::kCpu, 1),
-        controllers::write_view(twist_integrator_initialized, controllers::Device::kCpu, 1)}}};
+        controllers::write_view(twist_integrator_initialized, controllers::Device::kCpu, 1)}},
+      controllers::write_view(command_twist, controllers::Device::kCpu, 1, kCartesianDim)};
   const controllers::CartesianUnifiedForceAdmittanceController::Inputs inputs{
       controllers::read_view(desired_wrench, controllers::Device::kCpu, 1, kCartesianDim),
       controllers::read_view(external_wrench, controllers::Device::kCpu, 1, kCartesianDim),
@@ -601,7 +603,7 @@ int nvidia::srl::controllers::examples::ur::run_unified_force_admittance_example
       status[0] = 0;
       const controllers::Result controller_result = controller.step(inputs);
       const Eigen::Map<const Eigen::Vector<double, 6>> acceleration(commanded_acceleration.data());
-      const Eigen::Map<const Eigen::Vector<double, 6>> desired_twist(twist.data());
+      const Eigen::Map<const Eigen::Vector<double, 6>> desired_twist(command_twist.data());
       const Eigen::Map<const Eigen::Vector<double, 6>> desired_pose_offset(pose_offset.data());
       desired_pose =
           controllers::examples::apply_cartesian_pose_offset(initial_pose, desired_pose_offset);

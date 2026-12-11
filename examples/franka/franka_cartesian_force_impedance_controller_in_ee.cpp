@@ -281,7 +281,7 @@ int main(int argc, char** argv) {
       return EXIT_FAILURE;
     }
     const franka::RobotState initial_state = robot.readOnce();
-    if (!franka_example::state_is_finite(initial_state)) {
+    if (!franka_example::force_impedance_state_is_finite(initial_state)) {
       std::cerr << "Initial robot state contains a non-finite value.\n";
       return EXIT_FAILURE;
     }
@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
       const auto callback_start = std::chrono::steady_clock::now();
       ++summary.samples;
       const double dt_seconds = period.toSec();
-      if (!franka_example::state_is_finite(state) || !std::isfinite(dt_seconds) ||
+      if (!franka_example::force_impedance_state_is_finite(state) || !std::isfinite(dt_seconds) ||
           dt_seconds < 0.0 || (summary.samples > 1 && dt_seconds == 0.0)) {
         summary.stop_reason = "invalid state or control period";
         franka_example::record_callback_time(callback_start, summary);
@@ -315,13 +315,8 @@ int main(int argc, char** argv) {
           Eigen::Map<const Eigen::Matrix<double, 4, 4>>(state.O_T_EE.data());
       const Eigen::Vector<double, 7> dq =
           Eigen::Map<const Eigen::Vector<double, 7>>(state.dq.data());
-      const Eigen::Vector<double, 6> base_wrench =
-          Eigen::Map<const Eigen::Vector<double, 6>>(state.O_F_ext_hat_K.data());
-
-      const Eigen::Matrix3d ee_rotation_base = base_to_ee.topLeftCorner<3, 3>().transpose();
-      Eigen::Vector<double, 6> ee_wrench;
-      ee_wrench.head<3>() = ee_rotation_base * base_wrench.head<3>();
-      ee_wrench.tail<3>() = ee_rotation_base * base_wrench.tail<3>();
+      const Eigen::Vector<double, 6> ee_wrench =
+          franka_example::external_wrench_at_ee_in_ee_axes(state);
       const Eigen::Matrix4d ee_to_desired = base_to_ee.inverse() * initial_pose;
       const Eigen::Vector<double, 6> pose_error =
           controllers::examples::cartesian_pose_error(ee_to_desired, Eigen::Matrix4d::Identity());
@@ -331,7 +326,7 @@ int main(int argc, char** argv) {
           std::max(maximum_absolute_force_newtons, std::abs(final_measured_force_newtons));
 
       if (!franka_example::all_finite(mass) || !franka_example::all_finite(body_jacobian) ||
-          !franka_example::all_finite(coriolis) || !ee_wrench.allFinite() ||
+          !franka_example::all_finite(coriolis) || !franka_example::all_finite(ee_wrench) ||
           !ee_to_desired.allFinite() || !pose_error.allFinite()) {
         summary.stop_reason = "invalid input";
         franka_example::record_callback_time(callback_start, summary);

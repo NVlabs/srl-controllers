@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-NVIDIA-2022-03-22
 """Generated typed public block API. See tools/generate_public_blocks.py."""
+
 # Standard Library
 from dataclasses import dataclass, field
 from enum import Enum
@@ -471,7 +472,11 @@ class JointDamping:
 
 @dataclass(frozen=True)
 class JointDampingDoubleDiagonalizationParameters:
-    """Typed caller-owned parameters."""
+    """Typed caller-owned parameters.
+
+    Attributes:
+        damping_factors: Dimensionless ratios in ascending mass-normalized frequency.
+    """
 
     damping_factors: Parameter
 
@@ -500,7 +505,7 @@ class JointDampingDoubleDiagonalizationStorage:
 
 
 class JointDampingDoubleDiagonalization:
-    """Joint damping double diagonalization with caller-owned CPU/CUDA arrays."""
+    """Joint modal damping with strictly positive stiffness."""
 
     def __init__(
         self,
@@ -830,7 +835,11 @@ class CartesianDamping:
 
 @dataclass(frozen=True)
 class CartesianDampingDoubleDiagonalizationParameters:
-    """Typed caller-owned parameters."""
+    """Typed caller-owned parameters.
+
+    Attributes:
+        damping_factors: Dimensionless ratios in ascending mass-normalized frequency.
+    """
 
     damping_factors: Parameter
 
@@ -859,7 +868,7 @@ class CartesianDampingDoubleDiagonalizationStorage:
 
 
 class CartesianDampingDoubleDiagonalization:
-    """Cartesian damping double diagonalization with caller-owned CPU/CUDA arrays."""
+    """Cartesian modal damping with zero damping at zero frequency."""
 
     def __init__(
         self,
@@ -1647,7 +1656,11 @@ class EnergyTank:
 
 @dataclass(frozen=True)
 class VariableCartesianUnifiedForceImpedanceControllerParameters:
-    """Typed caller-owned parameters."""
+    """Typed caller-owned parameters.
+
+    Attributes:
+        damping_factors: Dimensionless ratios in ascending mass-normalized frequency.
+    """
 
     initial_stiffness_matrix: Parameter
     maximum_stiffness: Parameter

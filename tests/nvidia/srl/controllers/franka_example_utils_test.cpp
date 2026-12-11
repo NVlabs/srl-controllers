@@ -7,6 +7,7 @@
 
 #include <franka/rate_limiting.h>
 #include <eigen3/Eigen/Core>
+#include <eigen3/Eigen/Geometry>
 
 #include <algorithm>
 #include <array>
@@ -236,7 +237,8 @@ TEST(FrankaExampleUtilsTest, AdmittanceDoesNotClampAccelerationVelocityOrPose) {
   for (int step = 0; step < 500; ++step) {
     ASSERT_TRUE(workspace.step_admittance(wrench, 0.001));
     for (std::size_t axis = 0; axis < 6; ++axis) {
-      maximum_speed[axis] = std::max(maximum_speed[axis], std::abs(workspace.twist()[axis]));
+      maximum_speed[axis] =
+          std::max(maximum_speed[axis], std::abs(workspace.virtual_twist()[axis]));
     }
   }
   for (std::size_t axis = 0; axis < 6; ++axis) {
@@ -335,6 +337,111 @@ TEST(FrankaExampleUtilsTest, FiniteChecksRejectInvalidStateAndTorqueShape) {
   EXPECT_FALSE(franka_example::valid_joint_torques(Eigen::VectorXd::Zero(6)));
 }
 
+franka::RobotState displaced_stiffness_state() {
+  franka::RobotState state{};
+  // Column-major: EE x, y, z point along base y, z, x, respectively.
+  state.O_T_EE = {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0.3, -0.2, 0.4, 1};
+  // K is rotated about EE z and displaced 0.1 m along EE z (base x).
+  state.EE_T_K = {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0.1, 1};
+  state.O_F_ext_hat_K = {0, 10, 0, 0, 0, 0};
+  return state;
+}
+
+void expect_wrench_at_ee(const franka::RobotState& state,
+                         const std::array<double, 6>& expected_base,
+                         const std::array<double, 6>& expected_ee) {
+  const auto base_wrench = franka_example::external_wrench_at_ee_in_base_axes(state);
+  const auto ee_wrench = franka_example::external_wrench_at_ee_in_ee_axes(state);
+  for (std::size_t i = 0; i < expected_base.size(); ++i) {
+    EXPECT_NEAR(base_wrench(i), expected_base[i], 1e-12) << "base component " << i;
+    EXPECT_NEAR(ee_wrench(i), expected_ee[i], 1e-12) << "EE component " << i;
+  }
+}
+
+TEST(FrankaExampleUtilsTest, DisplacedStiffnessOriginAddsMomentInBothAxisConventions) {
+  expect_wrench_at_ee(displaced_stiffness_state(), {0, 10, 0, 0, 0, 1}, {10, 0, 0, 0, 1, 0});
+}
+
+TEST(FrankaExampleUtilsTest, CoincidentStiffnessOriginPreservesMoment) {
+  franka::RobotState state = displaced_stiffness_state();
+  state.EE_T_K[14] = 0.0;
+  state.O_F_ext_hat_K = {0, 10, 0, 2, 3, 4};
+  expect_wrench_at_ee(state, {0, 10, 0, 2, 3, 4}, {10, 0, 0, 3, 4, 2});
+}
+
+TEST(FrankaExampleUtilsTest, ForceImpedanceStateRejectsNonfiniteStiffnessPose) {
+  franka::RobotState state = displaced_stiffness_state();
+  ASSERT_TRUE(franka_example::force_impedance_state_is_finite(state));
+  state.EE_T_K[12] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(franka_example::force_impedance_state_is_finite(state));
+}
+
+TEST(FrankaExampleUtilsTest, FiniteInputsCanOverflowDuringWrenchShift) {
+  franka::RobotState state{};
+  state.O_T_EE = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  state.EE_T_K = state.O_T_EE;
+  state.EE_T_K[12] = 2.0;
+  state.O_F_ext_hat_K[1] = std::numeric_limits<double>::max();
+
+  ASSERT_TRUE(franka_example::force_impedance_state_is_finite(state));
+  EXPECT_FALSE(
+      franka_example::all_finite(franka_example::external_wrench_at_ee_in_base_axes(state)));
+  EXPECT_FALSE(franka_example::all_finite(franka_example::external_wrench_at_ee_in_ee_axes(state)));
+}
+
+TEST(FrankaExampleUtilsTest, WrenchShiftPreservesPowerAndJointTorques) {
+  const franka::RobotState state = displaced_stiffness_state();
+  const Eigen::Vector3d ee_position_m(0.3, -0.2, 0.4);
+  const Eigen::Vector3d k_position_m(0.4, -0.2, 0.4);
+  const Eigen::Vector3d first_axis = Eigen::Vector3d::UnitZ();
+  const Eigen::Vector3d second_axis = Eigen::Vector3d::UnitX();
+  using Jacobian = Eigen::Matrix<double, 6, 7>;
+  using SpatialVector = Eigen::Matrix<double, 6, 1>;
+  using JointVector = Eigen::Matrix<double, 7, 1>;
+  // Evaluate each point directly using a z-axis joint through EE and an x-axis
+  // joint through the base origin.
+  const auto jacobian_at_point = [&](const Eigen::Vector3d& position_m) {
+    Jacobian jacobian = Jacobian::Zero();
+    jacobian.col(0).head<3>() = first_axis.cross(position_m - ee_position_m);
+    jacobian.col(0).tail<3>() = first_axis;
+    jacobian.col(1).head<3>() = second_axis.cross(position_m);
+    jacobian.col(1).tail<3>() = second_axis;
+    return jacobian;
+  };
+  const Jacobian k_jacobian = jacobian_at_point(k_position_m);
+  const Jacobian ee_jacobian = jacobian_at_point(ee_position_m);
+  const SpatialVector k_twist = 0.5 * k_jacobian.col(0) + 0.25 * k_jacobian.col(1);
+  const SpatialVector ee_twist = 0.5 * ee_jacobian.col(0) + 0.25 * ee_jacobian.col(1);
+
+  // The fixture's inverse axis permutation maps base (x,y,z) to EE (y,z,x).
+  const std::array<int, 6> ee_rows_in_base = {1, 2, 0, 4, 5, 3};
+  Jacobian body_jacobian;
+  SpatialVector body_twist;
+  for (Eigen::Index row = 0; row < body_jacobian.rows(); ++row) {
+    body_jacobian.row(row) = ee_jacobian.row(ee_rows_in_base[row]);
+    body_twist(row) = ee_twist(ee_rows_in_base[row]);
+  }
+
+  const Eigen::Map<const SpatialVector> k_wrench(state.O_F_ext_hat_K.data());
+  const SpatialVector ee_wrench = franka_example::external_wrench_at_ee_in_base_axes(state);
+  const SpatialVector body_wrench = franka_example::external_wrench_at_ee_in_ee_axes(state);
+  const double reference_power_w = k_wrench.dot(k_twist);
+  EXPECT_NEAR(reference_power_w, -0.5, 1e-12);
+  EXPECT_NEAR(ee_wrench.dot(ee_twist), reference_power_w, 1e-12);
+  EXPECT_NEAR(body_wrench.dot(body_twist), reference_power_w, 1e-12);
+
+  const JointVector reference_torque_nm = k_jacobian.transpose() * k_wrench;
+  const JointVector ee_torque_nm = ee_jacobian.transpose() * ee_wrench;
+  const JointVector body_torque_nm = body_jacobian.transpose() * body_wrench;
+  JointVector expected_torque_nm;
+  expected_torque_nm << 1, -4, 0, 0, 0, 0, 0;
+  for (Eigen::Index joint = 0; joint < expected_torque_nm.size(); ++joint) {
+    EXPECT_NEAR(reference_torque_nm(joint), expected_torque_nm(joint), 1e-12);
+    EXPECT_NEAR(ee_torque_nm(joint), reference_torque_nm(joint), 1e-12);
+    EXPECT_NEAR(body_torque_nm(joint), reference_torque_nm(joint), 1e-12);
+  }
+}
+
 TEST(FrankaExampleUtilsTest, TorqueRateLimitMatchesLibfranka) {
   franka::RobotState state;
   state.tau_J_d = {0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 0.0};
@@ -395,6 +502,31 @@ TEST(FrankaExampleUtilsTest, AdmittancePoseOffsetIsRelativeToFixedReferenceInBas
 int main(int argc, char* argv[]) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+TEST(FrankaForceTank, RawForceRetainsMeasuredWrenchSign) {
+  constexpr std::size_t kZ = 2;
+  constexpr double kDesiredForceNewtons = -10.0;
+  constexpr double kMeasuredForceNewtons = -3.0;
+  constexpr double kExpectedRawForceNewtons = -17.0;
+  constexpr double kPeriodSeconds = 0.001;
+  franka_example::force_tank::ForceTankWorkspace workspace;
+  ASSERT_TRUE(workspace.prepare().ok());
+  const Eigen::Matrix<double, 7, 7> mass = Eigen::Matrix<double, 7, 7>::Identity();
+  const Eigen::Matrix<double, 6, 7> jacobian = Eigen::Matrix<double, 6, 7>::Identity();
+  const Eigen::Vector<double, 7> velocity = Eigen::Vector<double, 7>::Zero();
+  const Eigen::Vector<double, 6> pose_error = Eigen::Vector<double, 6>::Zero();
+  Eigen::Vector<double, 6> measured = Eigen::Vector<double, 6>::Zero();
+  Eigen::Vector<double, 6> desired = Eigen::Vector<double, 6>::Zero();
+  measured[kZ] = kMeasuredForceNewtons;
+  desired[kZ] = kDesiredForceNewtons;
+
+  ASSERT_TRUE(
+      workspace.step(pose_error, velocity, mass, jacobian, measured, desired, kPeriodSeconds));
+  const auto& raw_wrench = workspace.raw_force_wrench();
+  for (std::size_t axis = 0; axis < raw_wrench.size(); ++axis) {
+    EXPECT_NEAR(raw_wrench[axis], axis == kZ ? kExpectedRawForceNewtons : 0.0, 1e-12);
+  }
 }
 
 TEST(FrankaForceTank, PowerSignDepletionAndUpstreamFailure) {

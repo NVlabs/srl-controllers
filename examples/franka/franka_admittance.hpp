@@ -49,6 +49,7 @@ struct AdmittanceStepTrace {
   std::uint64_t input_hold_count{};
   std::array<double, kCartesianDim> acceleration{};
   std::array<double, kCartesianDim> twist{};
+  std::array<double, kCartesianDim> command_twist{};
   std::array<double, kCartesianDim> pose_offset{};
   std::array<double, kCartesianDim> pose_previous_signal{};
   std::array<double, kCartesianDim> twist_previous_signal{};
@@ -85,6 +86,8 @@ inline void print_admittance_step(std::ostream& output, const AdmittanceStepTrac
          << " controller_output_acceleration=";
   print_trace_array(output, trace.acceleration);
   output << " controller_output_twist_O_m_s_rad_s=";
+  print_trace_array(output, trace.command_twist);
+  output << " controller_state_virtual_twist_O_m_s_rad_s=";
   print_trace_array(output, trace.twist);
   output << " controller_output_pose_offset_O_m_rad=";
   print_trace_array(output, trace.pose_offset);
@@ -177,7 +180,8 @@ class AdmittanceWorkspace {
          controllers::write_view(
              twist_previous_signal_, controllers::Device::kCpu, 1, kCartesianDim),
          controllers::write_view(pose_integrator_initialized_, controllers::Device::kCpu, 1),
-         controllers::write_view(twist_integrator_initialized_, controllers::Device::kCpu, 1)}};
+         controllers::write_view(twist_integrator_initialized_, controllers::Device::kCpu, 1)},
+        controllers::write_view(command_twist_, controllers::Device::kCpu, 1, kCartesianDim)};
 
     admittance_inputs_ = {
         controllers::read_view(external_wrench_, controllers::Device::kCpu, 1, kCartesianDim),
@@ -221,7 +225,8 @@ class AdmittanceWorkspace {
   }
 
   const std::array<double, kCartesianDim>& acceleration() const { return commanded_acceleration_; }
-  const std::array<double, kCartesianDim>& twist() const { return twist_; }
+  const std::array<double, kCartesianDim>& twist() const { return command_twist_; }
+  const std::array<double, kCartesianDim>& virtual_twist() const { return twist_; }
   const std::array<double, kCartesianDim>& pose_offset() const { return pose_offset_; }
   bool last_step_invoked() const { return last_step_invoked_; }
 
@@ -254,7 +259,8 @@ class AdmittanceWorkspace {
     trace.input_safety_valid = trace_input_safety_valid_;
     trace.input_hold_count = trace_input_hold_count_;
     trace.acceleration = commanded_acceleration_;
-    trace.twist = twist_;
+    trace.twist = virtual_twist();
+    trace.command_twist = twist();
     trace.pose_offset = pose_offset_;
     trace.pose_previous_signal = pose_previous_signal_;
     trace.twist_previous_signal = twist_previous_signal_;
@@ -280,6 +286,7 @@ class AdmittanceWorkspace {
   std::array<double, kCartesianDim> commanded_acceleration_{};
   std::array<double, kCartesianDim> pose_offset_{};
   std::array<double, kCartesianDim> twist_{};
+  std::array<double, kCartesianDim> command_twist_{};
   std::array<double, kCartesianDim> pose_previous_signal_{};
   std::array<double, kCartesianDim> twist_previous_signal_{};
   std::array<std::uint8_t, 1> pose_integrator_initialized_{};

@@ -327,7 +327,7 @@ template <typename T>
 struct JointFixture {
   OutputFixture<T> output;
   std::array<T, 4> stiffness{100, 2, 2, 120};
-  std::array<T, 2> damping{1, 1};
+  std::array<T, 2> damping{1, 2};
   std::array<T, 4> position_error{T{0.1}, T{-0.1}, T{0.05}, T{0.2}};
   std::array<T, 4> velocity_error{T{0.2}, T{0.1}, T{-0.1}, T{0.05}};
   std::array<T, 4> acceleration{T{0.1}, T{0.2}, T{0.3}, T{0.4}};
@@ -444,7 +444,7 @@ struct AdmittanceFixture {
                                         controllers::CartesianUnifiedForceAdmittanceController,
                                         controllers::CartesianAdmittancePoseController>;
   OutputFixture<T, 6> output;
-  std::array<std::array<T, 12>, 7> state{};
+  std::array<std::array<T, 12>, 8> state{};
   std::array<std::array<std::uint8_t, 2>, 4> initialized{};
   std::array<T, 36> zero_matrix{};
   std::array<T, 36> mass{};
@@ -469,6 +469,7 @@ struct AdmittanceFixture {
     const auto flag = [this](std::size_t index) {
       return controllers::write_view(initialized[index], controllers::Device::kCpu, 2);
     };
+    storage.command_twist = signal(7);
     const controllers::AdmittanceStateStorage admittance{
         signal(0), signal(1), signal(2), signal(3), flag(0), flag(1)};
     const auto zero_parameter =

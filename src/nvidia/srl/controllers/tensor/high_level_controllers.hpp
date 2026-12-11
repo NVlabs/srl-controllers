@@ -31,6 +31,7 @@ Result apply_unified_force_admittance_parameters(const ParameterSetView& paramet
 Result reset_unified_force_admittance(std::size_t num_envs,
                                       StateView& state,
                                       const TensorView& reset_mask,
+                                      const MutableTensorView& command_twist,
                                       MutableStatusView status);
 Result step_unified_force_admittance(const TensorView& desired_wrench,
                                      const TensorView& external_wrench,
@@ -40,6 +41,7 @@ Result step_unified_force_admittance(const TensorView& desired_wrench,
                                      StatusView parameter_status,
                                      StateView& state,
                                      const MutableTensorView& commanded_acceleration,
+                                     const MutableTensorView& command_twist,
                                      MutableStatusView status);
 
 }  // namespace nvidia::srl::controllers::detail::tensor

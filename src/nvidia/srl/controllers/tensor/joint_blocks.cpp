@@ -16,6 +16,7 @@
 #include "nvidia/srl/controllers/detail/component_core.hpp"
 
 #include "tensor/common.hpp"
+#include "tensor/modal_damping.hpp"
 #include "tensor/symmetric_matrix_policy.hpp"
 #ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
 #include "tensor/joint_blocks_cuda.hpp"
@@ -528,19 +529,6 @@ void matvec_n(const Scalar matrix[kMaxJointDim][kMaxJointDim],
 }
 
 template <typename Scalar>
-void scale_rows_n(const Scalar input[kMaxJointDim][kMaxJointDim],
-                  const Scalar row_scale[kMaxJointDim],
-                  Scalar output[kMaxJointDim][kMaxJointDim],
-                  const std::size_t rows,
-                  const std::size_t cols) {
-  for (std::size_t row = 0; row < rows; ++row) {
-    for (std::size_t col = 0; col < cols; ++col) {
-      output[row][col] = row_scale[row] * input[row][col];
-    }
-  }
-}
-
-template <typename Scalar>
 bool validate_and_symmetrize_external_n(Scalar matrix[kMaxJointDim][kMaxJointDim],
                                         const std::size_t dim) {
   Scalar scale = static_cast<Scalar>(0);
@@ -817,27 +805,20 @@ bool compute_double_diagonalization_damping_matrix(
   if (!symmetrize_derived_n(transformed_stiffness, joint_dim)) {
     return false;
   }
-  Scalar transformed_stiffness_sqrt[kMaxJointDim][kMaxJointDim]{};
-  if (!matrix_roots_n(transformed_stiffness,
-                      transformed_stiffness_sqrt,
-                      static_cast<Scalar*>(nullptr),
-                      joint_dim,
-                      true)) {
+  Scalar eigenvalues[kMaxJointDim]{};
+  Scalar scale{};
+  if (!symmetric_eigen_n(transformed_stiffness, temp, eigenvalues, joint_dim, &scale) ||
+      !internal::valid_modal_spectrum(eigenvalues, joint_dim, true)) {
     return false;
   }
-  Scalar d_stiffness[kMaxJointDim][kMaxJointDim]{};
-  Scalar left[kMaxJointDim][kMaxJointDim]{};
-  Scalar mass_sqrt_transpose[kMaxJointDim][kMaxJointDim]{};
-  scale_rows_n(transformed_stiffness_sqrt, damping_factors, d_stiffness, joint_dim, joint_dim);
-  multiply_n(mass_sqrt, d_stiffness, left, joint_dim, joint_dim, joint_dim);
-  transpose_n(mass_sqrt, mass_sqrt_transpose, joint_dim);
-  multiply_n(left, mass_sqrt_transpose, damping_matrix, joint_dim, joint_dim, joint_dim);
-  for (std::size_t row = 0; row < joint_dim; ++row) {
-    for (std::size_t col = 0; col < joint_dim; ++col) {
-      damping_matrix[row][col] =
-          detail::damping_double_diagonalization_value(damping_matrix[row][col]);
-    }
-  }
+  multiply_n(mass_sqrt, temp, mass_sqrt_inv, joint_dim, joint_dim, joint_dim);
+  internal::assemble_modal_damping<kMaxJointDim>(mass_sqrt_inv,
+                                                 eigenvalues,
+                                                 std::sqrt(scale),
+                                                 damping_factors,
+                                                 damping_matrix,
+                                                 kMaxJointDim,
+                                                 joint_dim);
   return true;
 }
 

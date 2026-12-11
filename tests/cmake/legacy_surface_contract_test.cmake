@@ -65,7 +65,20 @@ endforeach()
 
 file(GLOB PYTHON_TESTS RELATIVE "${CONTROLLERS_SOURCE_DIR}/python/tests/controllers"
   "${CONTROLLERS_SOURCE_DIR}/python/tests/controllers/*_test.py")
-set(ALLOWED_PYTHON_TESTS hardware_profiles_test.py isaac_adapters_test.py documentation_test.py controller_api_test.py version_test.py public_blocks_test.py equations_test.py composition_test.py public_inventory_test.py energy_tank_test.py cartesian_fields_test.py)
+set(ALLOWED_PYTHON_TESTS
+  hardware_profiles_test.py
+  isaac_adapters_test.py
+  documentation_test.py
+  controller_api_test.py
+  version_test.py
+  public_blocks_test.py
+  equations_test.py
+  composition_test.py
+  public_inventory_test.py
+  energy_tank_test.py
+  cartesian_fields_test.py
+  modal_damping_test.py
+)
 foreach(TEST_FILE IN LISTS PYTHON_TESTS)
   if(NOT TEST_FILE IN_LIST ALLOWED_PYTHON_TESTS)
     message(FATAL_ERROR "Retired Python regression test remains: ${TEST_FILE}")

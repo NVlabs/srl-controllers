@@ -17,6 +17,7 @@
 
 #include "tensor/cuda_component_tuning_profiles.hpp"
 #include "tensor/cuda_stream.hpp"
+#include "tensor/modal_damping.hpp"
 #include "tensor/symmetric_matrix_policy.hpp"
 
 namespace nvidia {
@@ -584,24 +585,6 @@ __device__ bool matrix_sqrt_tensor3_flat(const CudaTensor3View<Scalar> input,
 }
 
 template <typename Scalar>
-__device__ bool matrix_sqrt_flat(const Scalar* input,
-                                 Scalar* output,
-                                 Scalar* work_matrix,
-                                 Scalar* eigenvectors,
-                                 Scalar* eigenvalues,
-                                 const std::size_t dim,
-                                 const bool strict_positive) {
-  copy_flat(input, work_matrix, dim);
-  return matrix_roots_from_work_flat(work_matrix,
-                                     eigenvectors,
-                                     eigenvalues,
-                                     output,
-                                     static_cast<Scalar*>(nullptr),
-                                     dim,
-                                     strict_positive);
-}
-
-template <typename Scalar>
 __device__ bool inverse_flat(const Scalar* input,
                              Scalar* output,
                              Scalar* work_matrix,
@@ -740,6 +723,69 @@ __device__ void multiply_flat(const Scalar* left,
   }
 }
 
+// Both flat stiffness layouts use the same modal action once the normalized
+// stiffness is in work. Its eigensolver overwrites work, which then holds L U.
+template <typename Scalar>
+__device__ bool apply_joint_modal_damping(const CudaVectorParameterView<Scalar> damping_factors,
+                                          const CudaMatrixView<Scalar> velocity_error,
+                                          const std::size_t env,
+                                          const std::size_t dim,
+                                          const Scalar* mass_root,
+                                          Scalar* work,
+                                          Scalar* eigenvectors,
+                                          Scalar* eigenvalues,
+                                          Scalar* velocity,
+                                          Scalar* projections,
+                                          Scalar* exponents,
+                                          Scalar* torque) {
+  Scalar scale{};
+  if (!symmetric_eigen_work_flat(work, eigenvectors, eigenvalues, dim, &scale) ||
+      !internal::valid_modal_spectrum(eigenvalues, dim, true)) {
+    return false;
+  }
+  multiply_flat(mass_root, eigenvectors, work, dim);
+
+  std::size_t order[kMaxJointDim];
+  internal::sort_modal_columns(eigenvalues, dim, order);
+  internal::ModalMagnitude<Scalar> basis_range, frequency_range, ratio_range, velocity_range;
+  const Scalar scale_root = sqrt(scale);
+  // Store one frequency and ratio per solver column in the projection scratch.
+  for (std::size_t rank = 0; rank < dim; ++rank) {
+    const std::size_t col = order[rank];
+    projections[col] = internal::modal_frequency(scale_root, eigenvalues[col]);
+    exponents[col] = read_diagonal(damping_factors, env, rank);
+    if (exponents[col] != 0) {
+      frequency_range.include(projections[col]);
+      ratio_range.include(exponents[col]);
+    }
+    velocity[rank] = read_matrix(velocity_error, env, rank);
+    velocity_range.include(velocity[rank]);
+    for (std::size_t row = 0; row < dim; ++row) {
+      basis_range.include(flat_read(work, row, col));
+    }
+  }
+  const bool ordinary = internal::ordinary_modal_arithmetic(
+      basis_range, frequency_range, ratio_range, &velocity_range, dim);
+  for (std::size_t col = 0; col < dim; ++col) {
+    internal::weight_modal_projection(work,
+                                      velocity,
+                                      kMaxJointDim,
+                                      dim,
+                                      col,
+                                      projections[col],
+                                      exponents[col],
+                                      ordinary,
+                                      &projections[col],
+                                      &exponents[col]);
+  }
+  for (std::size_t row = 0; row < dim; ++row) {
+    const Scalar* basis_row = work + row * kMaxJointDim;
+    torque[row] = ordinary ? internal::modal_torque(basis_row, projections, dim)
+                           : internal::scaled_modal_torque(basis_row, projections, exponents, dim);
+  }
+  return true;
+}
+
 template <typename Scalar>
 __device__ bool compute_double_diagonalization_torque_flat(
     const CudaTensor3View<Scalar> joint_mass_matrix,
@@ -750,8 +796,8 @@ __device__ bool compute_double_diagonalization_torque_flat(
     const std::size_t joint_dim,
     Scalar* mass_sqrt,
     Scalar* mass_sqrt_inv,
-    Scalar* transformed_stiffness_sqrt,
-    Scalar* transformed_stiffness,
+    Scalar* normalized_stiffness,
+    Scalar* eigenvectors,
     Scalar* work_matrix,
     Scalar* eigenvalues,
     Scalar* velocity,
@@ -760,58 +806,31 @@ __device__ bool compute_double_diagonalization_torque_flat(
     Scalar* torque) {
   if (!copy_tensor3_square_to_flat(joint_mass_matrix, env, work_matrix, joint_dim) ||
       !validate_and_symmetrize_external_flat(work_matrix, joint_dim) ||
-      !matrix_roots_from_work_flat(work_matrix,
-                                   transformed_stiffness,
-                                   eigenvalues,
-                                   mass_sqrt,
-                                   mass_sqrt_inv,
+      !matrix_roots_from_work_flat(
+          work_matrix, eigenvectors, eigenvalues, mass_sqrt, mass_sqrt_inv, joint_dim, true)) {
+    return false;
+  }
+  if (!copy_tensor3_square_to_flat(stiffness_matrix, env, normalized_stiffness, joint_dim) ||
+      !validate_and_symmetrize_external_flat(normalized_stiffness, joint_dim)) {
+    return false;
+  }
+  multiply_flat(mass_sqrt_inv, normalized_stiffness, work_matrix, joint_dim);
+  multiply_flat_right_transpose(work_matrix, mass_sqrt_inv, normalized_stiffness, joint_dim);
+  if (!symmetrize_derived_flat(normalized_stiffness, joint_dim)) {
+    return false;
+  }
+  return apply_joint_modal_damping(damping_factors,
+                                   joint_velocity_error,
+                                   env,
                                    joint_dim,
-                                   true)) {
-    return false;
-  }
-  if (!copy_tensor3_square_to_flat(stiffness_matrix, env, transformed_stiffness_sqrt, joint_dim) ||
-      !validate_and_symmetrize_external_flat(transformed_stiffness_sqrt, joint_dim)) {
-    return false;
-  }
-  multiply_flat(mass_sqrt_inv, transformed_stiffness_sqrt, work_matrix, joint_dim);
-  multiply_flat_right_transpose(work_matrix, mass_sqrt_inv, transformed_stiffness_sqrt, joint_dim);
-  if (!symmetrize_derived_flat(transformed_stiffness_sqrt, joint_dim)) {
-    return false;
-  }
-  if (!matrix_sqrt_flat(transformed_stiffness_sqrt,
-                        transformed_stiffness_sqrt,
-                        work_matrix,
-                        transformed_stiffness,
-                        eigenvalues,
-                        joint_dim,
-                        true)) {
-    return false;
-  }
-  for (std::size_t dim = 0; dim < joint_dim; ++dim) {
-    velocity[dim] = read_matrix(joint_velocity_error, env, dim);
-  }
-  for (std::size_t row = 0; row < joint_dim; ++row) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < joint_dim; ++col) {
-      value += flat_read(mass_sqrt, col, row) * velocity[col];
-    }
-    right_vector[row] = value;
-  }
-  for (std::size_t row = 0; row < joint_dim; ++row) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < joint_dim; ++col) {
-      value += flat_read(transformed_stiffness_sqrt, row, col) * right_vector[col];
-    }
-    temp_vector[row] = read_diagonal(damping_factors, env, row) * value;
-  }
-  for (std::size_t row = 0; row < joint_dim; ++row) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < joint_dim; ++col) {
-      value += flat_read(mass_sqrt, row, col) * temp_vector[col];
-    }
-    torque[row] = detail::damping_double_diagonalization_value(value);
-  }
-  return true;
+                                   mass_sqrt,
+                                   normalized_stiffness,
+                                   eigenvectors,
+                                   eigenvalues,
+                                   velocity,
+                                   right_vector,
+                                   temp_vector,
+                                   torque);
 }
 
 // The generic controller path above deliberately keeps its historical 32-wide
@@ -838,6 +857,13 @@ __device__ Scalar specialized_warp_max(Scalar value, const unsigned int warp_mas
     value = fmax(value, __shfl_down_sync(warp_mask, value, offset));
   }
   return __shfl_sync(warp_mask, value, 0);
+}
+
+template <typename Scalar>
+__device__ internal::ModalMagnitude<Scalar> specialized_warp_magnitude(
+    const internal::ModalMagnitude<Scalar>& range, const unsigned int warp_mask) {
+  return {-specialized_warp_max(-range.minimum, warp_mask),
+          specialized_warp_max(range.maximum, warp_mask)};
 }
 
 __device__ bool specialized_warp_all(const bool predicate, const unsigned int warp_mask) {
@@ -1143,8 +1169,8 @@ __device__ bool specialized_double_diagonalization(
     const std::size_t dim,
     Scalar* mass_sqrt,
     Scalar* mass_sqrt_inverse,
-    Scalar* transformed_stiffness_sqrt,
-    Scalar* transformed_stiffness,
+    Scalar* normalized_stiffness,
+    Scalar* eigenvectors,
     Scalar* work,
     Scalar* eigenvalues,
     Scalar* velocity,
@@ -1162,7 +1188,7 @@ __device__ bool specialized_double_diagonalization(
   __syncwarp(warp_mask);
   if (!specialized_validate_and_symmetrize<Scalar, Capacity>(work, dim, lane, warp_mask) ||
       !specialized_matrix_roots<Scalar, Capacity>(work,
-                                                  transformed_stiffness,
+                                                  eigenvectors,
                                                   eigenvalues,
                                                   mass_sqrt,
                                                   mass_sqrt_inverse,
@@ -1176,65 +1202,77 @@ __device__ bool specialized_double_diagonalization(
     const std::size_t row = index / dim;
     const std::size_t col = index % dim;
     specialized_write<Scalar, Capacity>(
-        transformed_stiffness_sqrt, row, col, read_parameter_matrix(stiffness_view, env, row, col));
+        normalized_stiffness, row, col, read_parameter_matrix(stiffness_view, env, row, col));
   }
   __syncwarp(warp_mask);
   if (!specialized_validate_and_symmetrize<Scalar, Capacity>(
-          transformed_stiffness_sqrt, dim, lane, warp_mask)) {
+          normalized_stiffness, dim, lane, warp_mask)) {
     return false;
   }
   specialized_multiply<Scalar, Capacity>(
-      mass_sqrt_inverse, transformed_stiffness_sqrt, work, dim, false, lane, warp_mask);
+      mass_sqrt_inverse, normalized_stiffness, work, dim, false, lane, warp_mask);
   specialized_multiply<Scalar, Capacity>(
-      work, mass_sqrt_inverse, transformed_stiffness_sqrt, dim, true, lane, warp_mask);
-  if (!specialized_symmetrize<Scalar, Capacity>(transformed_stiffness_sqrt, dim, lane, warp_mask)) {
+      work, mass_sqrt_inverse, normalized_stiffness, dim, true, lane, warp_mask);
+  if (!specialized_symmetrize<Scalar, Capacity>(normalized_stiffness, dim, lane, warp_mask)) {
     return false;
   }
-  for (std::size_t index = static_cast<std::size_t>(lane); index < element_count; index += 32U) {
-    const std::size_t row = index / dim;
-    const std::size_t col = index % dim;
-    specialized_write<Scalar, Capacity>(
-        work, row, col, specialized_read<Scalar, Capacity>(transformed_stiffness_sqrt, row, col));
-  }
-  __syncwarp(warp_mask);
-  if (!specialized_matrix_roots<Scalar, Capacity>(work,
-                                                  transformed_stiffness,
-                                                  eigenvalues,
-                                                  transformed_stiffness_sqrt,
-                                                  nullptr,
-                                                  dim,
-                                                  true,
-                                                  lane,
-                                                  warp_mask)) {
+  Scalar scale{};
+  if (!specialized_symmetric_eigen<Scalar, Capacity>(
+          normalized_stiffness, eigenvectors, eigenvalues, dim, &scale, lane, warp_mask)) {
     return false;
   }
-  for (std::size_t col = static_cast<std::size_t>(lane); col < dim; col += 32U) {
+  const std::size_t col = static_cast<std::size_t>(lane);
+  const bool active = col < dim;
+  const Scalar local_eigenvalue = active ? eigenvalues[col] : static_cast<Scalar>(0);
+  const Scalar maximum = specialized_warp_max(fabs(local_eigenvalue), warp_mask);
+  const Scalar threshold =
+      internal::SymmetricMatrixPolicy<Scalar>::spectral_relative_tolerance(dim) * maximum;
+  if (!specialized_warp_all(!active || local_eigenvalue > threshold, warp_mask)) {
+    return false;
+  }
+  specialized_multiply<Scalar, Capacity>(
+      mass_sqrt, eigenvectors, work, dim, false, lane, warp_mask);
+
+  Scalar frequency = 0;
+  Scalar ratio = 0;
+  internal::ModalMagnitude<Scalar> basis_range, frequency_range, ratio_range, velocity_range;
+  if (active) {
+    frequency = internal::modal_frequency(sqrt(scale), local_eigenvalue);
+    ratio = read_diagonal(damping_factors, env, internal::modal_rank(eigenvalues, dim, col));
+    if (ratio != 0) {
+      frequency_range.include(frequency);
+      ratio_range.include(ratio);
+    }
     velocity[col] = read_matrix(velocity_error, env, col);
+    velocity_range.include(velocity[col]);
+    for (std::size_t row = 0; row < dim; ++row) {
+      basis_range.include(specialized_read<Scalar, Capacity>(work, row, col));
+    }
+  }
+  basis_range = specialized_warp_magnitude(basis_range, warp_mask);
+  frequency_range = specialized_warp_magnitude(frequency_range, warp_mask);
+  ratio_range = specialized_warp_magnitude(ratio_range, warp_mask);
+  velocity_range = specialized_warp_magnitude(velocity_range, warp_mask);
+  const bool ordinary = internal::ordinary_modal_arithmetic(
+      basis_range, frequency_range, ratio_range, &velocity_range, dim);
+  __syncwarp(warp_mask);
+  if (active) {
+    internal::weight_modal_projection(work,
+                                      velocity,
+                                      Capacity,
+                                      dim,
+                                      col,
+                                      frequency,
+                                      ratio,
+                                      ordinary,
+                                      &right_vector[col],
+                                      &temporary[col]);
   }
   __syncwarp(warp_mask);
-  for (std::size_t row = static_cast<std::size_t>(lane); row < dim; row += 32U) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < dim; ++col) {
-      value += specialized_read<Scalar, Capacity>(mass_sqrt, col, row) * velocity[col];
-    }
-    right_vector[row] = value;
-  }
-  __syncwarp(warp_mask);
-  for (std::size_t row = static_cast<std::size_t>(lane); row < dim; row += 32U) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < dim; ++col) {
-      value += specialized_read<Scalar, Capacity>(transformed_stiffness_sqrt, row, col) *
-               right_vector[col];
-    }
-    temporary[row] = read_diagonal(damping_factors, env, row) * value;
-  }
-  __syncwarp(warp_mask);
-  for (std::size_t row = static_cast<std::size_t>(lane); row < dim; row += 32U) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < dim; ++col) {
-      value += specialized_read<Scalar, Capacity>(mass_sqrt, row, col) * temporary[col];
-    }
-    torque[row] = detail::damping_double_diagonalization_value(value);
+  if (active) {
+    const Scalar* basis_row = work + col * Capacity;
+    torque[col] = ordinary ? internal::modal_torque(basis_row, right_vector, dim)
+                           : internal::scaled_modal_torque(basis_row, right_vector, temporary, dim);
   }
   __syncwarp(warp_mask);
   return true;
@@ -1250,8 +1288,8 @@ __device__ bool compute_double_diagonalization_torque_flat(
     const std::size_t joint_dim,
     Scalar* mass_sqrt,
     Scalar* mass_sqrt_inv,
-    Scalar* transformed_stiffness_sqrt,
-    Scalar* transformed_stiffness,
+    Scalar* normalized_stiffness,
+    Scalar* eigenvectors,
     Scalar* work_matrix,
     Scalar* eigenvalues,
     Scalar* velocity,
@@ -1260,59 +1298,31 @@ __device__ bool compute_double_diagonalization_torque_flat(
     Scalar* torque) {
   if (!copy_tensor3_square_to_flat(joint_mass_matrix, env, work_matrix, joint_dim) ||
       !validate_and_symmetrize_external_flat(work_matrix, joint_dim) ||
-      !matrix_roots_from_work_flat(work_matrix,
-                                   transformed_stiffness,
-                                   eigenvalues,
-                                   mass_sqrt,
-                                   mass_sqrt_inv,
+      !matrix_roots_from_work_flat(
+          work_matrix, eigenvectors, eigenvalues, mass_sqrt, mass_sqrt_inv, joint_dim, true)) {
+    return false;
+  }
+  if (!copy_parameter_square_to_flat(stiffness_matrix, env, normalized_stiffness, joint_dim) ||
+      !validate_and_symmetrize_external_flat(normalized_stiffness, joint_dim)) {
+    return false;
+  }
+  multiply_flat(mass_sqrt_inv, normalized_stiffness, work_matrix, joint_dim);
+  multiply_flat_right_transpose(work_matrix, mass_sqrt_inv, normalized_stiffness, joint_dim);
+  if (!symmetrize_derived_flat(normalized_stiffness, joint_dim)) {
+    return false;
+  }
+  return apply_joint_modal_damping(damping_factors,
+                                   joint_velocity_error,
+                                   env,
                                    joint_dim,
-                                   true)) {
-    return false;
-  }
-  if (!copy_parameter_square_to_flat(
-          stiffness_matrix, env, transformed_stiffness_sqrt, joint_dim) ||
-      !validate_and_symmetrize_external_flat(transformed_stiffness_sqrt, joint_dim)) {
-    return false;
-  }
-  multiply_flat(mass_sqrt_inv, transformed_stiffness_sqrt, work_matrix, joint_dim);
-  multiply_flat_right_transpose(work_matrix, mass_sqrt_inv, transformed_stiffness_sqrt, joint_dim);
-  if (!symmetrize_derived_flat(transformed_stiffness_sqrt, joint_dim)) {
-    return false;
-  }
-  if (!matrix_sqrt_flat(transformed_stiffness_sqrt,
-                        transformed_stiffness_sqrt,
-                        work_matrix,
-                        transformed_stiffness,
-                        eigenvalues,
-                        joint_dim,
-                        true)) {
-    return false;
-  }
-  for (std::size_t dim = 0; dim < joint_dim; ++dim) {
-    velocity[dim] = read_matrix(joint_velocity_error, env, dim);
-  }
-  for (std::size_t row = 0; row < joint_dim; ++row) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < joint_dim; ++col) {
-      value += flat_read(mass_sqrt, col, row) * velocity[col];
-    }
-    right_vector[row] = value;
-  }
-  for (std::size_t row = 0; row < joint_dim; ++row) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < joint_dim; ++col) {
-      value += flat_read(transformed_stiffness_sqrt, row, col) * right_vector[col];
-    }
-    temp_vector[row] = read_diagonal(damping_factors, env, row) * value;
-  }
-  for (std::size_t row = 0; row < joint_dim; ++row) {
-    Scalar value = static_cast<Scalar>(0);
-    for (std::size_t col = 0; col < joint_dim; ++col) {
-      value += flat_read(mass_sqrt, row, col) * temp_vector[col];
-    }
-    torque[row] = detail::damping_double_diagonalization_value(value);
-  }
-  return true;
+                                   mass_sqrt,
+                                   normalized_stiffness,
+                                   eigenvectors,
+                                   eigenvalues,
+                                   velocity,
+                                   right_vector,
+                                   temp_vector,
+                                   torque);
 }
 
 template <typename Scalar>
@@ -1537,9 +1547,9 @@ __global__ void step_double_diagonalization_kernel(CudaMatrixView<Scalar> joint_
   Scalar* storage = reinterpret_cast<Scalar*>(shared_storage);
   Scalar* mass_sqrt = storage;
   Scalar* mass_sqrt_inv = mass_sqrt + kJointMatrixElements;
-  Scalar* transformed_stiffness_sqrt = mass_sqrt_inv + kJointMatrixElements;
-  Scalar* transformed_stiffness = transformed_stiffness_sqrt + kJointMatrixElements;
-  Scalar* work_matrix = transformed_stiffness + kJointMatrixElements;
+  Scalar* normalized_stiffness = mass_sqrt_inv + kJointMatrixElements;
+  Scalar* eigenvectors = normalized_stiffness + kJointMatrixElements;
+  Scalar* work_matrix = eigenvectors + kJointMatrixElements;
   Scalar* eigenvalues = work_matrix + kJointMatrixElements;
   Scalar* velocity = eigenvalues + kMaxJointDim;
   Scalar* right_vector = velocity + kMaxJointDim;
@@ -1553,8 +1563,8 @@ __global__ void step_double_diagonalization_kernel(CudaMatrixView<Scalar> joint_
                                                   joint_dim,
                                                   mass_sqrt,
                                                   mass_sqrt_inv,
-                                                  transformed_stiffness_sqrt,
-                                                  transformed_stiffness,
+                                                  normalized_stiffness,
+                                                  eigenvectors,
                                                   work_matrix,
                                                   eigenvalues,
                                                   velocity,
@@ -1617,9 +1627,9 @@ __global__ void step_joint_impedance_kernel(CudaMatrixView<Scalar> joint_positio
   Scalar* storage = reinterpret_cast<Scalar*>(shared_storage);
   Scalar* mass_sqrt = storage;
   Scalar* mass_sqrt_inv = mass_sqrt + kJointMatrixElements;
-  Scalar* transformed_stiffness_sqrt = mass_sqrt_inv + kJointMatrixElements;
-  Scalar* transformed_stiffness = transformed_stiffness_sqrt + kJointMatrixElements;
-  Scalar* work_matrix = transformed_stiffness + kJointMatrixElements;
+  Scalar* normalized_stiffness = mass_sqrt_inv + kJointMatrixElements;
+  Scalar* eigenvectors = normalized_stiffness + kJointMatrixElements;
+  Scalar* work_matrix = eigenvectors + kJointMatrixElements;
   Scalar* eigenvalues = work_matrix + kJointMatrixElements;
   Scalar* velocity = eigenvalues + kMaxJointDim;
   Scalar* right_vector = velocity + kMaxJointDim;
@@ -1633,8 +1643,8 @@ __global__ void step_joint_impedance_kernel(CudaMatrixView<Scalar> joint_positio
                                                   joint_dim,
                                                   mass_sqrt,
                                                   mass_sqrt_inv,
-                                                  transformed_stiffness_sqrt,
-                                                  transformed_stiffness,
+                                                  normalized_stiffness,
+                                                  eigenvectors,
                                                   work_matrix,
                                                   eigenvalues,
                                                   velocity,
@@ -1766,9 +1776,9 @@ __global__ void step_joint_impedance_specialized_kernel(
   Scalar* const warp_storage = storage + static_cast<std::size_t>(warp) * kScalarsPerWarp;
   Scalar* const mass_sqrt = warp_storage;
   Scalar* const mass_sqrt_inverse = mass_sqrt + Capacity * Capacity;
-  Scalar* const transformed_stiffness_sqrt = mass_sqrt_inverse + Capacity * Capacity;
-  Scalar* const transformed_stiffness = transformed_stiffness_sqrt + Capacity * Capacity;
-  Scalar* const work = transformed_stiffness + Capacity * Capacity;
+  Scalar* const normalized_stiffness = mass_sqrt_inverse + Capacity * Capacity;
+  Scalar* const eigenvectors = normalized_stiffness + Capacity * Capacity;
+  Scalar* const work = eigenvectors + Capacity * Capacity;
   Scalar* const eigenvalues = work + Capacity * Capacity;
   Scalar* const velocity = eigenvalues + Capacity;
   Scalar* const right_vector = velocity + Capacity;
@@ -1782,8 +1792,8 @@ __global__ void step_joint_impedance_specialized_kernel(
                                                             joint_dim,
                                                             mass_sqrt,
                                                             mass_sqrt_inverse,
-                                                            transformed_stiffness_sqrt,
-                                                            transformed_stiffness,
+                                                            normalized_stiffness,
+                                                            eigenvectors,
                                                             work,
                                                             eigenvalues,
                                                             velocity,

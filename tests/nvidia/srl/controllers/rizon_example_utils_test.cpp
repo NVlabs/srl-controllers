@@ -283,6 +283,26 @@ TEST(RizonExampleUtilsTest, TorqueFilterAppliesMagnitudeMarginAndSlewLimit) {
       desired, limits, 0.001, 0.75, previous, streamed, magnitude_limited, slew_limited));
 }
 
+TEST(RizonExampleUtilsTest, CartesianCycleReaderPreservesBothWrenchEstimates) {
+  constexpr std::array<double, 6> kWorldWrench{1.0, -2.0, 3.0, -4.0, 5.0, -6.0};
+  constexpr std::array<double, 6> kTcpWrench{-7.0, 8.0, -9.0, 10.0, -11.0, 12.0};
+  flexiv::rdk::RobotStates state{};
+  state.q.assign(rizon_example::kJointCount, 0.0);
+  state.dq.assign(rizon_example::kJointCount, 0.0);
+  state.tau.assign(rizon_example::kJointCount, 0.0);
+  state.timestamp = {12, 34};
+  state.tcp_pose = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+  state.ext_wrench_in_world = kWorldWrench;
+  state.ext_wrench_in_tcp = kTcpWrench;
+
+  rizon_example::CycleData cycle;
+  ASSERT_TRUE(rizon_example::fill_cartesian_cycle_data(state, cycle));
+  for (std::size_t axis = 0; axis < kWorldWrench.size(); ++axis) {
+    EXPECT_DOUBLE_EQ(cycle.external_wrench_world[axis], kWorldWrench[axis]);
+    EXPECT_DOUBLE_EQ(cycle.external_wrench_tcp[axis], kTcpWrench[axis]);
+  }
+}
+
 TEST(RizonExampleUtilsTest, EveryControllerWorkspacePreparesWithoutRobotHardware) {
   rizon_example::JointImpedanceExample joint_impedance;
   const auto joint_impedance_result = joint_impedance.prepare();
@@ -321,7 +341,10 @@ TEST(RizonExampleUtilsTest, EveryControllerWorkspacePreparesWithoutRobotHardware
   admittance_cycle.mass.setIdentity();
   admittance_cycle.world_jacobian.leftCols<rizon_example::kCartesianDim>().setIdentity();
   ASSERT_TRUE(cartesian_admittance.set_initial_state(admittance_cycle));
+  admittance_cycle.external_wrench_world.setZero();
+  admittance_cycle.external_wrench_tcp.setZero();
   admittance_cycle.external_wrench_world[0] = 10.0;
+  admittance_cycle.external_wrench_tcp[0] = -10.0;
   rizon_example::CartesianMotionCommand admittance_command;
   for (std::size_t sample = 0; sample < 3; ++sample) {
     ASSERT_TRUE(cartesian_admittance.step(admittance_cycle,
@@ -340,6 +363,66 @@ TEST(RizonExampleUtilsTest, EveryControllerWorkspacePreparesWithoutRobotHardware
       nvidia::srl::controllers::CartesianFrame::kEndEffector, 10.0);
   const auto force_impedance_ee_result = force_impedance_ee.prepare();
   ASSERT_TRUE(force_impedance_ee_result.ok()) << force_impedance_ee_result.message;
+}
+
+TEST(RizonExampleUtilsTest, ForceImpedanceUsesSelectedWrenchAndTcpJacobian) {
+  using nvidia::srl::controllers::CartesianFrame;
+  constexpr Eigen::Index kZ = 2;
+  constexpr double kDisplacementMeters = 0.08;
+  constexpr double kFullForceDistanceMeters = 0.06;
+  constexpr double kZeroForceDistanceMeters = 0.10;
+  constexpr double kShapingScale = (kZeroForceDistanceMeters - kDisplacementMeters) /
+                                   (kZeroForceDistanceMeters - kFullForceDistanceMeters);
+  constexpr double kProportionalGain = 1.0;
+  constexpr double kPerturbationNewtons = 2.0;
+  constexpr double kElapsedSeconds = 1.0;
+
+  for (const CartesianFrame frame : {CartesianFrame::kRobotBase, CartesianFrame::kEndEffector}) {
+    const bool tcp_frame = frame == CartesianFrame::kEndEffector;
+    SCOPED_TRACE(tcp_frame ? "TCP axes" : "world axes");
+    const double target_force_newtons = tcp_frame ? 10.0 : -15.0;
+    rizon_example::ForceImpedanceExample baseline(frame, target_force_newtons);
+    rizon_example::ForceImpedanceExample world_perturbation(frame, target_force_newtons);
+    rizon_example::ForceImpedanceExample tcp_perturbation(frame, target_force_newtons);
+    rizon_example::CycleData cycle;
+    cycle.joint_position.setZero();
+    cycle.joint_velocity.setZero();
+    cycle.mass.setIdentity();
+    cycle.world_jacobian.setIdentity();
+    cycle.tcp_jacobian = cycle.world_jacobian;
+    cycle.tcp_jacobian.row(kZ) *= 2.0;
+    cycle.external_wrench_world.setZero();
+    cycle.external_wrench_tcp.setZero();
+    for (auto* workspace : {&baseline, &world_perturbation, &tcp_perturbation}) {
+      const auto result = workspace->prepare();
+      ASSERT_TRUE(result.ok()) << result.message;
+      ASSERT_TRUE(workspace->set_initial_state(cycle));
+    }
+    cycle.world_tcp_pose(kZ, 3) = kDisplacementMeters;
+
+    rizon_example::JointVector baseline_torque;
+    rizon_example::JointVector world_torque;
+    rizon_example::JointVector tcp_torque;
+    ASSERT_TRUE(baseline.step(
+        cycle, kElapsedSeconds, rizon_example::kNominalPeriodSeconds, baseline_torque));
+    cycle.external_wrench_world[kZ] = kPerturbationNewtons;
+    ASSERT_TRUE(world_perturbation.step(
+        cycle, kElapsedSeconds, rizon_example::kNominalPeriodSeconds, world_torque));
+    cycle.external_wrench_world[kZ] = 0.0;
+    cycle.external_wrench_tcp[kZ] = kPerturbationNewtons;
+    ASSERT_TRUE(tcp_perturbation.step(
+        cycle, kElapsedSeconds, rizon_example::kNominalPeriodSeconds, tcp_torque));
+
+    const auto& jacobian = tcp_frame ? cycle.tcp_jacobian : cycle.world_jacobian;
+    const auto& selected_torque = tcp_frame ? tcp_torque : world_torque;
+    const auto& unselected_torque = tcp_frame ? world_torque : tcp_torque;
+    const rizon_example::JointVector expected_delta =
+        -jacobian.row(kZ).transpose() * (kShapingScale * kProportionalGain * kPerturbationNewtons);
+    for (Eigen::Index joint = 0; joint < baseline_torque.size(); ++joint) {
+      EXPECT_NEAR(selected_torque[joint] - baseline_torque[joint], expected_delta[joint], 1e-12);
+      EXPECT_NEAR(unselected_torque[joint] - baseline_torque[joint], 0.0, 1e-12);
+    }
+  }
 }
 
 }  // namespace

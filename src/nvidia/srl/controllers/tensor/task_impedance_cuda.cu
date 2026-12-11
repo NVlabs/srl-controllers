@@ -16,6 +16,7 @@
 #include "nvidia/srl/controllers/detail/component_core.hpp"
 
 #include "tensor/cuda_stream.hpp"
+#include "tensor/modal_damping.hpp"
 #include "tensor/symmetric_matrix_policy.hpp"
 
 namespace nvidia {
@@ -436,13 +437,11 @@ __device__ bool calculate_damping(TaskWorkspace<Scalar>* workspace, const std::s
   Scalar* inverse_root_transpose = workspace->matrices[5];
   Scalar* temporary = workspace->matrices[6];
   Scalar* transformed_stiffness = workspace->matrices[7];
-  Scalar* transformed_root = workspace->matrices[8];
   Scalar* scratch_a = workspace->matrices[9];
   Scalar* scratch_b = workspace->matrices[10];
   Scalar* scratch_c = workspace->matrices[11];
   Scalar* scratch_d = workspace->matrices[12];
   Scalar* scratch_e = workspace->matrices[13];
-  Scalar* scratch_f = workspace->matrices[14];
   Scalar* eigenvalues = workspace->vectors[1];
   if (!validate_and_symmetrize(mass, dim) || !validate_and_symmetrize(stiffness, dim)) {
     return false;
@@ -472,33 +471,15 @@ __device__ bool calculate_damping(TaskWorkspace<Scalar>* workspace, const std::s
       transformed_stiffness[col * dim + row] = value;
     }
   }
-  if (!matrix_roots(transformed_stiffness,
-                    transformed_root,
-                    scratch_a,
-                    false,
-                    false,
-                    dim,
-                    scratch_b,
-                    eigenvalues,
-                    scratch_c,
-                    scratch_d,
-                    scratch_e,
-                    scratch_f)) {
+  Scalar scale{};
+  if (!symmetric_eigen(transformed_stiffness, temporary, eigenvalues, &scale, scratch_a, dim) ||
+      !internal::valid_modal_spectrum(eigenvalues, dim, false)) {
     return false;
   }
-  Scalar* scaled_root = scratch_a;
-  Scalar* left = scratch_b;
-  Scalar* mass_root_transpose = scratch_c;
-  for (std::size_t row = 0; row < dim; ++row) {
-    for (std::size_t col = 0; col < dim; ++col) {
-      scaled_root[row * dim + col] = workspace->vectors[0][row] * transformed_root[row * dim + col];
-    }
-  }
-  multiply(mass_root, scaled_root, left, dim);
-  transpose(mass_root, mass_root_transpose, dim);
-  multiply(left, mass_root_transpose, damping, dim);
+  multiply(mass_root, temporary, mass_inverse_root, dim);
+  internal::assemble_modal_damping<kMaxTaskDim>(
+      mass_inverse_root, eigenvalues, sqrt(scale), workspace->vectors[0], damping, dim, dim);
   for (std::size_t index = 0; index < dim * dim; ++index) {
-    damping[index] = detail::damping_double_diagonalization_value(damping[index]);
     if (!isfinite(damping[index])) {
       return false;
     }

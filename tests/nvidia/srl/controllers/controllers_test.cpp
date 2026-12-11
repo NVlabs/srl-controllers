@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -141,6 +142,7 @@ struct ForceStateFixture {
 };
 
 struct AdmittanceStateFixture {
+  std::array<double, kCartesianDim> command_twist{};
   std::array<double, kCartesianDim> pose{};
   std::array<double, kCartesianDim> twist{};
   std::array<double, kCartesianDim> pose_previous{};
@@ -272,6 +274,7 @@ TEST(ControllersTest, ForceAdmittanceRejectsCrossStateOverlapBeforeParameterWrit
   controllers::CartesianUnifiedForceAdmittanceController::Storage storage;
   static_cast<controllers::ControllerOutputStorage&>(storage) = output.view();
   storage.state = {force.view(), admittance.view()};
+  storage.command_twist = controllers::write_view(admittance.command_twist, config.device, 1, 6);
   storage.state.admittance.pose_offset = storage.state.force.integrated_error;
   controllers::CartesianUnifiedForceAdmittanceController controller;
   EXPECT_EQ(controller.prepare(config, {}, storage).code, controllers::ResultCode::kInvalidView);
@@ -403,6 +406,7 @@ TEST(ControllersTest, UnifiedForceAdmittanceUsesExternalMinusDesiredAndAtomicSta
   controllers::CartesianUnifiedForceAdmittanceController::Storage storage;
   static_cast<controllers::ControllerOutputStorage&>(storage) = output.view();
   storage.state = {force.view(), admittance.view()};
+  storage.command_twist = controllers::write_view(admittance.command_twist, config.device, 1, 6);
   ASSERT_TRUE(controller.prepare(config, parameters, storage).ok());
   std::array<double, 6> desired{1, 1, 1, 1, 1, 1};
   std::array<double, 6> external{};
@@ -740,12 +744,14 @@ TEST(ControllersTest, RemainingPublicControllersExecuteCpuLifecycle) {
     OutputFixture<kCartesianDim> output;
     std::array<double, kCartesianDim> pose_offset{};
     std::array<double, kCartesianDim> twist{};
+    std::array<double, kCartesianDim> command_twist{};
     std::array<double, kCartesianDim> pose_previous{};
     std::array<double, kCartesianDim> twist_previous{};
     std::array<std::uint8_t, 1> pose_initialized{};
     std::array<std::uint8_t, 1> twist_initialized{};
     controllers::CartesianAdmittancePoseController::Storage storage;
     static_cast<controllers::ControllerOutputStorage&>(storage) = output.view();
+    storage.command_twist = controllers::write_view(command_twist, config.device, 1, kCartesianDim);
     storage.state = {
         controllers::write_view(pose_offset, controllers::Device::kCpu, 1, kCartesianDim),
         controllers::write_view(twist, controllers::Device::kCpu, 1, kCartesianDim),
@@ -768,7 +774,9 @@ TEST(ControllersTest, RemainingPublicControllersExecuteCpuLifecycle) {
             controllers::read_view(ones, controllers::Device::kCpu, kCartesianDim))};
     controllers::CartesianAdmittancePoseController controller;
     ASSERT_TRUE(controller.prepare(config, parameters, storage).ok());
+    EXPECT_EQ(controller.outputs().commanded_twist.data, command_twist.data());
     ASSERT_TRUE(controller.reset().ok());
+    command_twist = ones;
     ASSERT_TRUE(
         controller
             .step({controllers::read_view(zeros, controllers::Device::kCpu, 1, kCartesianDim),
@@ -777,6 +785,7 @@ TEST(ControllersTest, RemainingPublicControllersExecuteCpuLifecycle) {
             .ok());
     EXPECT_EQ(output.command, zeros);
     EXPECT_EQ(twist, zeros);
+    EXPECT_EQ(command_twist, zeros);
     EXPECT_EQ(pose_offset, zeros);
     EXPECT_EQ(output.status[0], 0U);
   }
@@ -1171,8 +1180,9 @@ TEST(ControllersTest, RequirementsDescribeAllCallerOwnedStorageRoles) {
   const auto expect_requirements = [](const controllers::Requirements& requirements,
                                       const std::size_t state_count,
                                       const std::size_t scratch_count,
-                                      const bool has_safety) {
-    EXPECT_EQ(requirements.output_count, 3U);
+                                      const bool has_safety,
+                                      const std::size_t output_count = 3) {
+    EXPECT_EQ(requirements.output_count, output_count);
     EXPECT_STREQ(requirements.outputs[1].name, "parameter_status");
     EXPECT_STREQ(requirements.outputs[2].name, "status");
     EXPECT_EQ(requirements.state_count, state_count);
@@ -1183,6 +1193,19 @@ TEST(ControllersTest, RequirementsDescribeAllCallerOwnedStorageRoles) {
       EXPECT_STREQ(requirements.state[requirements.state_count - 2].name, "valid_mask");
       EXPECT_STREQ(requirements.state[requirements.state_count - 1].name, "hold_count");
     }
+  };
+  const auto expect_admittance_requirements = [&](const controllers::Requirements& requirements,
+                                                  const std::size_t state_count) {
+    expect_requirements(requirements, state_count, 0, true, 4);
+    const auto& command_twist = requirements.outputs[3];
+    EXPECT_STREQ(command_twist.name, "command_twist");
+    EXPECT_EQ(command_twist.dtype, cartesian_config.dtype);
+    EXPECT_EQ(command_twist.device, cartesian_config.device);
+    EXPECT_EQ(command_twist.rank, 2);
+    EXPECT_EQ(command_twist.shape[0], static_cast<std::int64_t>(cartesian_config.batch_size));
+    EXPECT_EQ(command_twist.shape[1], kCartesianDim);
+    EXPECT_STREQ(command_twist.units, "meter_per_second_and_radian_per_second");
+    EXPECT_STREQ(command_twist.frame, "robot_base");
   };
 
   controllers::Requirements requirements;
@@ -1203,7 +1226,11 @@ TEST(ControllersTest, RequirementsDescribeAllCallerOwnedStorageRoles) {
   ASSERT_TRUE(
       controllers::CartesianAdmittancePoseController::requirements(cartesian_config, &requirements)
           .ok());
-  expect_requirements(requirements, 9, 0, true);
+  expect_admittance_requirements(requirements, 9);
+  ASSERT_TRUE(controllers::CartesianUnifiedForceAdmittanceController::requirements(cartesian_config,
+                                                                                   &requirements)
+                  .ok());
+  expect_admittance_requirements(requirements, 14);
   ASSERT_TRUE(
       controllers::OperationalSpaceController::requirements(cartesian_config, &requirements).ok());
   expect_requirements(requirements, 3, 0, true);
@@ -1518,6 +1545,165 @@ TYPED_TEST(ControllersBehaviorTest, ForceDerivativeAndIntegralHistoryStayRowLoca
   }
 }
 
+using RotationMatrix = std::array<std::array<double, 3>, 3>;
+
+RotationMatrix rotation_product(const RotationMatrix& a,
+                                const RotationMatrix& b,
+                                bool transpose_b = false) {
+  RotationMatrix result{};
+  for (std::size_t row = 0; row < 3; ++row) {
+    for (std::size_t col = 0; col < 3; ++col) {
+      for (std::size_t k = 0; k < 3; ++k) {
+        result[row][col] += a[row][k] * (transpose_b ? b[col][k] : b[k][col]);
+      }
+    }
+  }
+  return result;
+}
+
+template <typename Scalar>
+RotationMatrix rotation_exp_reference(const Scalar* phi) {
+  const double theta = std::hypot(
+      static_cast<double>(phi[0]), static_cast<double>(phi[1]), static_cast<double>(phi[2]));
+  const double a = theta == 0.0 ? 1.0 : std::sin(theta) / theta;
+  const double half_sinc = theta == 0.0 ? 1.0 : std::sin(theta / 2.0) / (theta / 2.0);
+  const double b = 0.5 * half_sinc * half_sinc;
+  const RotationMatrix skew{{{0, -phi[2], phi[1]}, {phi[2], 0, -phi[0]}, {-phi[1], phi[0], 0}}};
+  const RotationMatrix squared = rotation_product(skew, skew);
+  RotationMatrix result{};
+  for (std::size_t row = 0; row < 3; ++row) {
+    for (std::size_t col = 0; col < 3; ++col) {
+      result[row][col] = (row == col ? 1.0 : 0.0) + a * skew[row][col] + b * squared[row][col];
+    }
+  }
+  return result;
+}
+
+std::array<double, 3> rotation_log_reference(const RotationMatrix& rotation) {
+  const std::array<double, 3> axis_sine{(rotation[2][1] - rotation[1][2]) * 0.5,
+                                        (rotation[0][2] - rotation[2][0]) * 0.5,
+                                        (rotation[1][0] - rotation[0][1]) * 0.5};
+  const double sine = std::hypot(axis_sine[0], axis_sine[1], axis_sine[2]);
+  const double cosine = 0.5 * (rotation[0][0] + rotation[1][1] + rotation[2][2] - 1.0);
+  const double scale = sine == 0.0 ? 1.0 : std::atan2(sine, cosine) / sine;
+  return {axis_sine[0] * scale, axis_sine[1] * scale, axis_sine[2] * scale};
+}
+
+template <typename T, bool Fused>
+void check_seeded_geometric_admittance() {
+  constexpr auto cpu = controllers::Device::kCpu;
+  const controllers::ControllerConfig config{
+      cpu, controllers::dtype_for<T>(), 1, 6, {}, controllers::CartesianFrame::kRobotBase};
+  using Controller = std::conditional_t<Fused,
+                                        controllers::CartesianUnifiedForceAdmittanceController,
+                                        controllers::CartesianAdmittancePoseController>;
+  controllers::Requirements requirements;
+  ASSERT_TRUE(Controller::requirements(config, &requirements).ok());
+  ASSERT_EQ(requirements.output_count, 4U);
+  controllers::test_support::DescriptorStorage<T> buffers(requirements);
+  typename Controller::Storage storage;
+  static_cast<controllers::ControllerOutputStorage&>(storage) =
+      controllers::test_support::bind_output(buffers, "", requirements.outputs[0].name);
+  controllers::AdmittanceStateStorage admittance{buffers.view("admittance_pose"),
+                                                 buffers.view("admittance_twist"),
+                                                 buffers.view("pose_previous_signal"),
+                                                 buffers.view("twist_previous_signal"),
+                                                 buffers.view("pose_integrator_initialized"),
+                                                 buffers.view("twist_integrator_initialized")};
+  if constexpr (Fused) {
+    storage.state.admittance = admittance;
+    storage.state.force = {buffers.view("differentiator_previous_error"),
+                           buffers.view("differentiator_initialized"),
+                           buffers.view("integrator_previous_error"),
+                           buffers.view("integrated_error"),
+                           buffers.view("integrator_initialized")};
+  } else {
+    storage.state = admittance;
+  }
+  std::array<T, 36> zero_matrix{}, mass{};
+  std::array<T, 6> zeros{};
+  for (std::size_t dim = 0; dim < 6; ++dim) mass[7 * dim] = T{1};
+  const auto zero_matrix_param =
+      controllers::shared(controllers::read_view(zero_matrix, cpu, 6, 6));
+  const auto mass_param = controllers::shared(controllers::read_view(mass, cpu, 6, 6));
+  const auto zero_param = controllers::shared(controllers::read_view(zeros, cpu, 6));
+  typename Controller::Parameters parameters{};
+  parameters.stiffness_matrix = zero_matrix_param;
+  parameters.damping_matrix = zero_matrix_param;
+  parameters.virtual_mass_matrix = mass_param;
+  if constexpr (Fused) {
+    parameters.force = {zero_param, zero_param, zero_param, zero_param, {}, {}, zero_param};
+  } else {
+    parameters.force_filter_threshold = zero_param;
+  }
+  Controller controller;
+  EXPECT_EQ(controller.prepare(config, parameters, storage).code,
+            controllers::ResultCode::kInvalidView);
+  storage.command_twist = storage.command;
+  EXPECT_EQ(controller.prepare(config, parameters, storage).code,
+            controllers::ResultCode::kInvalidView);
+  std::array<T, 7> overlap{};
+  auto aliased = storage;
+  aliased.command = controllers::write_view(overlap.data(), cpu, 1, 6);
+  aliased.command_twist = controllers::write_view(overlap.data() + 1, cpu, 1, 6);
+  EXPECT_EQ(controller.prepare(config, parameters, aliased).code,
+            controllers::ResultCode::kInvalidView);
+  storage.command_twist = buffers.view("command_twist");
+  ASSERT_TRUE(buffers.all_bound_once());
+  auto& pose = buffers.template values<T>("admittance_pose");
+  auto& twist = buffers.template values<T>("admittance_twist");
+  const auto& command = buffers.template values<T>("command_twist");
+  pose[0] = T{1};
+  pose[3] = T{1};
+  twist[5] = T{1};
+  const RotationMatrix initial = rotation_exp_reference(pose.data() + 3);
+  ASSERT_TRUE(controller.prepare(config, parameters, storage).ok());
+  ASSERT_EQ(controller.outputs().commanded_twist.data, command.data());
+  EXPECT_EQ(command[5], T{0});
+  std::array<T, 1> dt{static_cast<T>(0.1)};
+  const auto wrench = controllers::read_view(zeros, cpu, 1, 6);
+  const auto duration = controllers::read_view(dt, cpu, 1);
+  const auto step = [&]() {
+    if constexpr (Fused) {
+      return controller.step({wrench, wrench, wrench, duration});
+    } else {
+      return controller.step({wrench, wrench, duration});
+    }
+  };
+  if constexpr (!Fused) {
+    ASSERT_TRUE(step().ok());
+    EXPECT_EQ(command[5], T{0});
+    EXPECT_EQ(twist[5], T{1});
+    EXPECT_EQ(pose[0], T{1});
+    EXPECT_EQ(pose[3], T{1});
+  }
+  ASSERT_TRUE(step().ok());
+  EXPECT_EQ(pose[0], T{1});
+  EXPECT_EQ(twist[5], T{1});
+  const std::array<T, 3> delta{T{0}, T{0}, dt[0]};
+  const auto expected = rotation_product(rotation_exp_reference(delta.data()), initial);
+  const auto actual = rotation_exp_reference(pose.data() + 3);
+  const double tolerance = std::is_same_v<T, float> ? 3e-5 : 1e-10;
+  for (const double error : rotation_log_reference(rotation_product(actual, expected, true))) {
+    EXPECT_NEAR(error, 0.0, tolerance);
+  }
+  const auto rotation_change = rotation_log_reference(rotation_product(actual, initial, true));
+  for (std::size_t dim = 0; dim < 3; ++dim) {
+    EXPECT_EQ(command[dim], T{0});
+    EXPECT_NEAR(command[dim + 3], rotation_change[dim] / dt[0], tolerance);
+  }
+  EXPECT_NEAR(command[5], 1.0, tolerance);
+  ASSERT_TRUE(controller.reset().ok());
+  for (const T value : command) EXPECT_EQ(value, T{0});
+  for (const T value : pose) EXPECT_EQ(value, T{0});
+  for (const T value : twist) EXPECT_EQ(value, T{0});
+}
+
+TYPED_TEST(ControllersBehaviorTest, AdmittanceIntegratesSeededFiniteRotation) {
+  check_seeded_geometric_admittance<TypeParam, false>();
+  check_seeded_geometric_admittance<TypeParam, true>();
+}
+
 TYPED_TEST(ControllersBehaviorTest, AdmittanceNondiagonalMassMatchesStatefulTrapezoidReference) {
   using T = TypeParam;
   constexpr controllers::Device cpu = controllers::Device::kCpu;
@@ -1534,6 +1720,7 @@ TYPED_TEST(ControllersBehaviorTest, AdmittanceNondiagonalMassMatchesStatefulTrap
   controllers::CartesianAdmittancePoseController::Storage storage;
   static_cast<controllers::ControllerOutputStorage&>(storage) =
       controllers::test_support::bind_output(buffers, "", requirements.outputs[0].name);
+  storage.command_twist = buffers.view("command_twist");
   storage.state = {buffers.view("admittance_pose"),
                    buffers.view("admittance_twist"),
                    buffers.view("pose_previous_signal"),
@@ -1596,34 +1783,56 @@ TYPED_TEST(ControllersBehaviorTest, AdmittanceNondiagonalMassMatchesStatefulTrap
                        : 0U);
       EXPECT_EQ(buffers.template values<std::uint8_t>("valid_mask")[row], 1U);
       EXPECT_EQ(buffers.template values<std::uint64_t>("hold_count")[row], failed ? 1U : 0U);
+      const auto start_pose = pose;
+      const auto start_twist = twist;
+      const std::size_t base = 6 * row;
+      std::array<double, 6> expected_command{};
       for (std::size_t pair = 0; pair < 3; ++pair) {
-        const std::size_t first = 6 * row + 2 * pair;
+        const std::size_t first = base + 2 * pair;
         const double f0 = 1.5 - pose[first] - 0.5 * twist[first];
         const double f1 = 1.5 - pose[first + 1] - 0.5 * twist[first + 1];
         const std::array<double, 2> acceleration{(f0 - 0.5 * f1) / 1.75,
                                                  (2 * f1 - 0.5 * f0) / 1.75};
+        if (failed) continue;
         for (std::size_t axis = 0; axis < 2; ++axis) {
           const std::size_t index = first + axis;
-          if (!failed) {
-            if (initialized[row]) {
-              const double old_twist = twist[index];
-              twist[index] += 0.5 * dt[row] * (acceleration[axis] + previous_acceleration[index]);
-              pose[index] += 0.5 * dt[row] * (twist[index] + old_twist);
-            }
-            previous_acceleration[index] = acceleration[axis];
-            last_output[index] = acceleration[axis];
-          }
-          EXPECT_NEAR(command[index], last_output[index], behavior_tolerance<T>());
-          EXPECT_NEAR(buffers.template values<T>("admittance_pose")[index],
-                      pose[index],
-                      behavior_tolerance<T>());
-          EXPECT_NEAR(buffers.template values<T>("admittance_twist")[index],
-                      twist[index],
-                      behavior_tolerance<T>());
-          EXPECT_NEAR(buffers.template values<T>("twist_previous_signal")[index],
-                      previous_acceleration[index],
-                      behavior_tolerance<T>());
+          if (initialized[row])
+            twist[index] += 0.5 * dt[row] * (acceleration[axis] + previous_acceleration[index]);
+          previous_acceleration[index] = acceleration[axis];
+          last_output[index] = acceleration[axis];
         }
+      }
+      if (!failed && initialized[row]) {
+        std::array<double, 3> increment{};
+        for (std::size_t dim = 0; dim < 3; ++dim) {
+          pose[base + dim] += 0.5 * dt[row] * (start_twist[base + dim] + twist[base + dim]);
+          increment[dim] = 0.5 * dt[row] * (start_twist[base + dim + 3] + twist[base + dim + 3]);
+          expected_command[dim] = (pose[base + dim] - start_pose[base + dim]) / dt[row];
+        }
+        const auto initial = rotation_exp_reference(start_pose.data() + base + 3);
+        const auto end = rotation_product(rotation_exp_reference(increment.data()), initial);
+        const auto phi = rotation_log_reference(end);
+        const auto angular = rotation_log_reference(rotation_product(end, initial, true));
+        for (std::size_t dim = 0; dim < 3; ++dim) {
+          pose[base + dim + 3] = phi[dim];
+          expected_command[dim + 3] = angular[dim] / dt[row];
+        }
+      }
+      for (std::size_t dim = 0; dim < 6; ++dim) {
+        const std::size_t index = base + dim;
+        EXPECT_NEAR(command[index], last_output[index], behavior_tolerance<T>());
+        EXPECT_NEAR(buffers.template values<T>("command_twist")[index],
+                    expected_command[dim],
+                    behavior_tolerance<T>());
+        EXPECT_NEAR(buffers.template values<T>("admittance_pose")[index],
+                    pose[index],
+                    behavior_tolerance<T>());
+        EXPECT_NEAR(buffers.template values<T>("admittance_twist")[index],
+                    twist[index],
+                    behavior_tolerance<T>());
+        EXPECT_NEAR(buffers.template values<T>("twist_previous_signal")[index],
+                    previous_acceleration[index],
+                    behavior_tolerance<T>());
       }
       initialized[row] = true;
     }
@@ -2373,6 +2582,288 @@ TEST(ControllersTest, CudaOperationalSpaceMassAppliesRegularization) {
 
   EXPECT_EQ(cudaFree(words), cudaSuccess);
   EXPECT_EQ(cudaFree(values), cudaSuccess);
+}
+#endif
+
+template <typename T>
+void check_direct_force_authority(controllers::Device device) {
+  using Controller = controllers::CartesianForceController;
+  using controllers::read_view;
+  using controllers::shared;
+  using controllers::write_view;
+  constexpr std::size_t batch = 2;
+  constexpr std::size_t width = batch * kCartesianDim;
+  enum Signal {
+    kCommand,
+    kCache,
+    kDiffPrevious,
+    kIntPrevious,
+    kIntegral,
+    kDesired,
+    kZero,
+    kPose,
+    kOverride,
+    kSignals
+  };
+  enum Gain { kP, kD, kI, kSeed, kMaximum, kShaping, kGains };
+  enum Mask {
+    kValid,
+    kDiffInitialized,
+    kIntInitialized,
+    kSelection,
+    kLimit,
+    kContact,
+    kOverrideMask,
+    kMasks
+  };
+  std::array<T, kSignals * width> values{};
+  std::array<T, kGains * kCartesianDim * kCartesianDim> gains{};
+  std::array<std::uint8_t, kMasks * width> masks{};
+  std::array<std::uint64_t, 3 * batch> words{};
+  std::array<T, batch> dt{static_cast<T>(0.01), static_cast<T>(0.01)};
+  auto* scalar_data = values.data();
+  auto* gain_data = gains.data();
+  auto* mask_data = masks.data();
+  auto* word_data = words.data();
+  auto* dt_data = dt.data();
+  controllers::ExecutionContext context{};
+#ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
+  CudaTestResources resources;
+  if (device == controllers::Device::kCuda) {
+    ASSERT_EQ(cudaStreamCreateWithFlags(&resources.stream, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(resources.allocate(&scalar_data, values.size()), cudaSuccess);
+    ASSERT_EQ(resources.allocate(&gain_data, gains.size()), cudaSuccess);
+    ASSERT_EQ(resources.allocate(&mask_data, masks.size()), cudaSuccess);
+    ASSERT_EQ(resources.allocate(&word_data, words.size()), cudaSuccess);
+    ASSERT_EQ(resources.allocate(&dt_data, dt.size()), cudaSuccess);
+    context.cuda_stream = resources.stream;
+  }
+#endif
+  const auto upload = [&](auto* device_data, const auto& host) {
+#ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
+    if (device == controllers::Device::kCuda) {
+      ASSERT_EQ(
+          cudaMemcpyAsync(
+              device_data, host.data(), sizeof(host), cudaMemcpyHostToDevice, resources.stream),
+          cudaSuccess);
+    }
+#else
+    (void)device_data;
+    (void)host;
+#endif
+  };
+  const auto download = [&](auto& host, const auto* device_data) {
+#ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
+    if (device == controllers::Device::kCuda) {
+      ASSERT_EQ(
+          cudaMemcpyAsync(
+              host.data(), device_data, sizeof(host), cudaMemcpyDeviceToHost, resources.stream),
+          cudaSuccess);
+    }
+#else
+    (void)host;
+    (void)device_data;
+#endif
+  };
+  const auto synchronize = [&]() {
+#ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
+    if (device == controllers::Device::kCuda) {
+      ASSERT_EQ(cudaStreamSynchronize(resources.stream), cudaSuccess);
+    }
+#endif
+  };
+
+  const auto signal = [&](Signal slot) {
+    return write_view(scalar_data + slot * width, device, batch, kCartesianDim);
+  };
+  const auto mask = [&](Mask slot, bool vector = false) {
+    auto* pointer = mask_data + slot * width;
+    return vector ? write_view(pointer, device, batch, kCartesianDim)
+                  : write_view(pointer, device, batch);
+  };
+  const auto gain = [&](Gain slot, bool dense = false) {
+    auto* pointer = gain_data + slot * kCartesianDim * kCartesianDim;
+    return shared(dense ? read_view(pointer, device, kCartesianDim, kCartesianDim)
+                        : read_view(pointer, device, kCartesianDim));
+  };
+  Controller::Storage storage;
+  storage.command = signal(kCommand);
+  storage.parameter_status = {word_data, batch, device};
+  storage.status = {word_data + batch, batch, device};
+  storage.safety = {signal(kCache), mask(kValid), write_view(word_data + 2 * batch, device, batch)};
+  storage.state = {signal(kDiffPrevious),
+                   mask(kDiffInitialized),
+                   signal(kIntPrevious),
+                   signal(kIntegral),
+                   mask(kIntInitialized)};
+  Controller::Config config;
+  config.device = device;
+  config.dtype = controllers::dtype_for<T>();
+  config.batch_size = batch;
+  config.cartesian_frame = controllers::CartesianFrame::kRobotBase;
+  config.use_shaping_function = true;
+  config.safety = {controllers::SafeOutputPolicy::kHoldLastValid, 3};
+
+  std::fill_n(gains.begin() + kMaximum * 36, 6, T{2});
+  std::fill_n(gains.begin() + kShaping * 36, 6, T{1});
+  gains[kI * 36] = T{1};
+  gains[kI * 36 + 1] = T{2};
+  gains[kI * 36 + 7] = T{1};
+  values[kDesired * width] = T{1};
+  values[kDesired * width + 1] = T{1};
+  values[kDesired * width + 6] = T{1};
+  std::fill_n(values.begin() + kPose * width, 6, T{3});
+  masks.fill(1U);
+  upload(scalar_data, values);
+  upload(gain_data, gains);
+  upload(mask_data, masks);
+  upload(dt_data, dt);
+
+  Controller controller;
+  const Controller::Parameters parameters{
+      gain(kP), gain(kD), gain(kI, true), gain(kSeed), gain(kMaximum), gain(kShaping)};
+  ASSERT_TRUE(controller.prepare(config, parameters, storage, context).ok());
+  ASSERT_TRUE(controller.reset({}, context).ok());
+  const Controller::Inputs inputs{signal(kZero).as_const(),
+                                  signal(kDesired).as_const(),
+                                  signal(kZero).as_const(),
+                                  signal(kPose).as_const(),
+                                  read_view(dt_data, device, batch)};
+  const auto tick = [&](controllers::ForceAuthorityInputs authority = {}) {
+    ASSERT_TRUE(controller.step_with_authority(inputs, authority, context).ok());
+    download(values, scalar_data);
+    download(words, word_data);
+    synchronize();
+  };
+  for (int interval = 0; interval <= 100; ++interval) {
+    SCOPED_TRACE(interval);
+    tick();
+    EXPECT_EQ(values[kCommand * width], T{0});
+    EXPECT_EQ(values[kIntegral * width], T{0});
+    EXPECT_EQ(values[kIntPrevious * width], T{0});
+    EXPECT_EQ(values[kDiffPrevious * width], T{1});
+    EXPECT_EQ(words[batch], 0U);
+    EXPECT_EQ(words[batch + 1], 0U);
+  }
+  EXPECT_NEAR(values[kIntegral * width + 6], 1.0, behavior_tolerance<T>());
+
+  std::fill_n(values.begin() + kPose * width, 6, T{0});
+  values[kOverride * width] = static_cast<T>(0.4);
+  values[kOverride * width + 1] = static_cast<T>(0.2);
+  masks[kOverrideMask * width + 1] = 0U;
+  masks[kLimit * width] = 0U;
+  masks[kContact * width] = 0U;
+  masks[kSelection * width] = 0U;
+  upload(scalar_data, values);
+  upload(mask_data, masks);
+  controllers::ForceAuthorityInputs authority{};
+  authority.integral_override = signal(kOverride).as_const();
+  authority.integral_override_mask = mask(kOverrideMask).as_const();
+  authority.contact_active = mask(kContact).as_const();
+  tick(authority);
+  EXPECT_EQ(values[kCommand * width], T{0});
+  EXPECT_NEAR(values[kIntegral * width], 0.4, behavior_tolerance<T>());
+
+  authority = {};
+  authority.integration_allowed = mask(kLimit, true).as_const();
+  tick(authority);
+  EXPECT_NEAR(values[kCommand * width], 1.8, behavior_tolerance<T>());
+  EXPECT_NEAR(values[kCommand * width + 1], 1.2, behavior_tolerance<T>());
+  EXPECT_NEAR(values[kIntegral * width + 1], 0.2, behavior_tolerance<T>());
+  EXPECT_EQ(values[kIntPrevious * width + 1], T{0});
+  tick();
+  EXPECT_NEAR(values[kIntegral * width], 0.405, behavior_tolerance<T>());
+  EXPECT_NEAR(values[kIntegral * width + 1], 0.205, behavior_tolerance<T>());
+  EXPECT_NEAR(values[kCommand * width], 1.815, behavior_tolerance<T>());
+
+  dt[0] = T{0};
+  upload(dt_data, dt);
+  authority = {};
+  authority.direction_mask = mask(kSelection, true).as_const();
+  tick(authority);
+  EXPECT_EQ(values[kCommand * width], T{0});
+  EXPECT_NEAR(values[kCommand * width + 1], 1.205, behavior_tolerance<T>());
+  EXPECT_EQ(words[batch],
+            controllers::status_bit(controllers::StatusFlag::kSafeMode) |
+                controllers::status_bit(controllers::StatusFlag::kInvalidDt) |
+                controllers::status_bit(controllers::StatusFlag::kOutputHeld));
+  tick();
+  EXPECT_EQ(values[kCommand * width], T{0});
+  EXPECT_NEAR(values[kCommand * width + 1], 1.205, behavior_tolerance<T>());
+  EXPECT_NEAR(values[kIntegral * width], 0.405, behavior_tolerance<T>());
+  EXPECT_EQ(words[2 * batch], 2U);
+
+  authority.integral_override = signal(kOverride).as_const();
+  EXPECT_EQ(controller.step_with_authority(inputs, authority, context).code,
+            controllers::ResultCode::kInvalidView);
+  authority.integral_override_mask = mask(kOverrideMask).as_const();
+  authority.integral_override = signal(kIntegral).as_const();
+  EXPECT_EQ(controller.step_with_authority(inputs, authority, context).code,
+            controllers::ResultCode::kInvalidView);
+  download(words, word_data);
+  synchronize();
+  EXPECT_EQ(words[2 * batch], 2U);
+
+  // An input-finite trapezoid overflow faults one row before any history is committed.
+  const T maximum = std::numeric_limits<T>::max();
+  const T large_seed = (T{1} - T{1} / T{1024}) * maximum;
+  gains[kSeed * 36] = large_seed;
+  gains[kI * 36] = T{0.125};
+  values[kDesired * width] = maximum / T{4};
+  dt[0] = static_cast<T>(0.01);
+  upload(gain_data, gains);
+  upload(scalar_data, values);
+  upload(dt_data, dt);
+  ASSERT_TRUE(controller.apply_parameters(parameters, context).ok());
+  ASSERT_TRUE(controller.reset({}, context).ok());
+  tick();
+  EXPECT_EQ(values[kIntegral * width], large_seed);
+  EXPECT_EQ(words[batch], 0U);
+  const T previous = values[kDesired * width];
+  const T cached = values[kCommand * width];
+  values[kDesired * width] += maximum / T{1024};
+  upload(scalar_data, values);
+  tick();
+  EXPECT_EQ(values[kIntegral * width], large_seed);
+  EXPECT_EQ(values[kDiffPrevious * width], previous);
+  EXPECT_EQ(values[kIntPrevious * width], previous);
+  EXPECT_EQ(values[kCommand * width], cached);
+  EXPECT_EQ(words[batch],
+            controllers::status_bit(controllers::StatusFlag::kSafeMode) |
+                controllers::status_bit(controllers::StatusFlag::kNonFiniteInput) |
+                controllers::status_bit(controllers::StatusFlag::kOutputHeld));
+  EXPECT_EQ(words[batch + 1], 0U);
+
+  // With zero PID gains, selection still masks both wrench feedforward terms.
+  std::fill_n(gains.begin() + kI * 36, 36, T{0});
+  gains[kSeed * 36] = T{0};
+  values[kDesired * width] = T{1};
+  values[kOverride * width] = T{3};
+  values[kOverride * width + 1] = T{4};
+  upload(gain_data, gains);
+  upload(scalar_data, values);
+  ASSERT_TRUE(controller.apply_parameters(parameters, context).ok());
+  ASSERT_TRUE(controller.reset({}, context).ok());
+  auto feedforward_inputs = inputs;
+  feedforward_inputs.feedforward_wrench = signal(kOverride).as_const();
+  authority = {};
+  authority.direction_mask = mask(kSelection, true).as_const();
+  ASSERT_TRUE(controller.step_with_authority(feedforward_inputs, authority, context).ok());
+  download(values, scalar_data);
+  download(words, word_data);
+  synchronize();
+  EXPECT_EQ(values[kCommand * width], T{0});
+  EXPECT_EQ(values[kCommand * width + 1], T{5});
+  EXPECT_EQ(words[batch], 0U);
+}
+
+TYPED_TEST(ControllersBehaviorTest, DirectForceAuthority) {
+  check_direct_force_authority<TypeParam>(controllers::Device::kCpu);
+}
+
+#ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
+TYPED_TEST(ControllersBehaviorTest, CudaDirectForceAuthority) {
+  check_direct_force_authority<TypeParam>(controllers::Device::kCuda);
 }
 #endif
 

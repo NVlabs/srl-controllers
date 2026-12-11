@@ -31,6 +31,12 @@ struct InertialStateStorage {
   MutableTensorView initialized{};
 };
 
+/// Caller-owned relative TCP displacement and principal rotation vector [m, rad].
+/// The virtual endpoint twist is [TCP linear, spatial angular] [m/s, rad/s],
+/// expressed in the same configured task axes. Orientation obeys Q_dot = hat(omega) Q.
+/// Standalone history stores the previous bounded acceleration and mirrors the endpoint twist.
+/// Fused history keeps snapshots of the starting pose and endpoint. See the public API guide
+/// for moving-reference transport, seeding, and migration.
 struct AdmittanceStateStorage {
   MutableTensorView pose_offset{};
   MutableTensorView twist{};
@@ -182,6 +188,7 @@ class NVIDIA_SRL_CONTROLLERS_API JointImpedanceController {
   using Config = ControllerConfig;
   struct Parameters {
     ParameterTensor stiffness_matrix{};
+    /** @brief Dimensionless damping ratios in ascending mass-normalized joint frequency. */
     ParameterTensor damping_factors{};
   };
   struct Inputs {
@@ -319,6 +326,7 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianImpedanceController {
   using Config = ControllerConfig;
   struct Parameters {
     ParameterTensor stiffness_matrix{};
+    /** @brief Dimensionless ratios in ascending task frequency across the complete task. */
     ParameterTensor damping_factors{};
   };
   struct Inputs {
@@ -466,6 +474,17 @@ class NVIDIA_SRL_CONTROLLERS_API BimanualTaskKinematics {
   bool prepared_{false};
 };
 
+/** @brief Converts an environment-on-robot disturbance and virtual drive into Cartesian motion.
+ *
+ * Supply [batch_size,6] wrench rows as [Fx, Fy, Fz, Mx, My, Mz], in N and N·m.
+ * Express both inputs in Config::cartesian_frame about the same task point. The caller handles
+ * frame rotations and moment transport. The virtual dynamics add the thresholded disturbance
+ * and the explicit drive to produce acceleration, twist, and pose offset.
+ *
+ * Orientation advances on SO(3).
+ * Prepare attaches caller-owned state. The first valid step primes both histories if either
+ * initialization flag is clear. Reset clears selected rows to relative identity and zero twist.
+ */
 class NVIDIA_SRL_CONTROLLERS_API CartesianAdmittancePoseController {
  public:
   using Config = ControllerConfig;
@@ -481,15 +500,16 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianAdmittancePoseController {
   };
   struct Inputs {
     TensorView external_wrench{};     ///< Environment-on-robot wrench, N and Nm.
-    TensorView feedforward_wrench{};  ///< Additional admittance drive, N and Nm.
+    TensorView feedforward_wrench{};  ///< Virtual drive in environment-on-robot sign, N and Nm.
     TensorView dt{};
   };
   struct Storage : ControllerOutputStorage {
     AdmittanceStateStorage state{};
+    MutableTensorView command_twist{};  ///< Required zero-initialized [batch_size, 6].
   };
   struct Outputs {
     MutableTensorView commanded_acceleration{};
-    MutableTensorView commanded_twist{};
+    MutableTensorView commanded_twist{};  ///< Accepted interval TCP twist in task axes.
     MutableTensorView commanded_pose_offset{};
     MutableStatusView status{};
   };
@@ -510,7 +530,7 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianAdmittancePoseController {
   Result step(const Inputs& inputs, ExecutionContext context = {}) noexcept;
   Outputs outputs() const noexcept {
     return Outputs{
-        storage_.command, storage_.state.twist, storage_.state.pose_offset, storage_.status};
+        storage_.command, storage_.command_twist, storage_.state.pose_offset, storage_.status};
   }
 
  private:
@@ -582,14 +602,37 @@ class NVIDIA_SRL_CONTROLLERS_API OperationalSpaceInverseDynamicsController
   Result step(const Inputs& inputs, ExecutionContext context = {}) noexcept;
 };
 
+/** @brief Optional packed, device-local views for an authority-aware force tick.
+ *
+ * Omitted authority masks enable every row and direction. Override values and their row mask
+ * must be supplied together. An override replaces the whole integral for each marked row.
+ */
+struct ForceAuthorityInputs {
+  TensorView direction_mask{};       ///< Bool [B,6], selects final command directions.
+  TensorView contact_active{};       ///< Bool [B], enables command and integration.
+  TensorView integration_allowed{};  ///< Bool [B,6], permits integration under downstream limits.
+  TensorView integral_override{};    ///< Controller dtype [B,6], in N·s and N·m·s in task axes.
+  TensorView integral_override_mask{};  ///< Bool [B], selects rows to replace on this tick.
+};
+
+/** @brief Regulates a robot-on-environment wrench using desired minus measured feedback.
+ *
+ * Supply [batch_size,6] wrench rows as [Fx, Fy, Fz, Mx, My, Mz], in N and N·m.
+ * Use the axes in Config::cartesian_frame and take moments about the same task point for all
+ * wrench inputs and the command. The caller handles frame rotations and moment transport.
+ * The command adds the PID correction, desired wrench, and additional feedforward, then
+ * applies shaping if enabled.
+ * Each PID gain may be shared diagonal [6], shared dense [6,6], per-batch diagonal [B,6],
+ * or per-batch dense [B,6,6]. Batching is explicit.
+ */
 class NVIDIA_SRL_CONTROLLERS_API CartesianForceController {
  public:
   using Config = CompositeControllerConfig;
   using Parameters = ForceControllerParameters;
   struct Inputs {
-    TensorView external_wrench{};
-    TensorView desired_wrench{};
-    TensorView feedforward_wrench{};
+    TensorView external_wrench{};     ///< Measured robot-on-environment wrench.
+    TensorView desired_wrench{};      ///< Robot-on-environment target and automatic feedforward.
+    TensorView feedforward_wrench{};  ///< Additional robot-on-environment feedforward.
     TensorView pose_error{};
     TensorView dt{};
   };
@@ -597,7 +640,7 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianForceController {
     ForceControllerStateStorage state{};
   };
   struct Outputs {
-    MutableTensorView commanded_wrench{};
+    MutableTensorView commanded_wrench{};  ///< Commanded robot-on-environment wrench.
     MutableStatusView status{};
   };
 
@@ -614,10 +657,28 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianForceController {
                  ExecutionContext context = {}) noexcept;
   Result apply_parameters(const Parameters& parameters, ExecutionContext context = {}) noexcept;
   Result reset(const ResetInputs& inputs = {}, ExecutionContext context = {}) noexcept;
+  /** @brief Run the regulator with integration independent of shaping and downstream limits. */
   Result step(const Inputs& inputs, ExecutionContext context = {}) noexcept;
+  /** @brief Gate or replace integrated wrench error using current command authority.
+   *
+   * Fully reset before first use and before switching step methods. A masked reset within this
+   * method restarts only selected rows. The initial seed contributes immediately and integration
+   * starts on the next valid sample. Held coordinates retain state and clear their previous
+   * integration sample. A marked override applies immediately and clears that row's sample.
+   * Selection and contact mask the complete shaped command. Downstream gating preserves the
+   * request for the application limiter. A limiter result from tick k can inform tick k+1.
+   * On CUDA, keep per-call arrays, parameters and storage live through stream completion and
+   * serialize operations sharing mutable controller storage.
+   */
+  Result step_with_authority(const Inputs& inputs,
+                             const ForceAuthorityInputs& authority,
+                             ExecutionContext context = {}) noexcept;
   Outputs outputs() const noexcept { return Outputs{storage_.command, storage_.status}; }
 
  private:
+  Result step_impl(const Inputs& inputs,
+                   const ForceAuthorityInputs* authority,
+                   ExecutionContext context) noexcept;
   Config config_{};
   Parameters parameters_{};
   Storage storage_{};
@@ -706,7 +767,20 @@ class NVIDIA_SRL_CONTROLLERS_API StaticCartesianImpedanceController {
   bool prepared_{false};
 };
 
-/** @brief Fused force-error PID and 6D Cartesian admittance controller. */
+/** @brief Converts environment-on-robot wrench error into Cartesian motion.
+ *
+ * Supply [batch_size,6] wrench rows as [Fx, Fy, Fz, Mx, My, Mz], in N and N·m.
+ * Express all inputs in Config::cartesian_frame about the same task point. The caller handles
+ * frame rotations and moment transport. The PID acts on measured minus desired with an error
+ * deadzone. The virtual dynamics use that correction plus the explicit drive to produce
+ * acceleration, twist, and pose offset. The desired wrench enters only through the error.
+ * In the same axes about the same point, a robot-on-environment target F_d corresponds to
+ * a desired environment-on-robot wrench of -F_d.
+ *
+ * Orientation advances on SO(3).
+ * Prepare attaches caller-owned state. Integration starts on the first valid step.
+ * Reset clears selected rows to relative identity, zero twist, and cleared PID history.
+ */
 class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceAdmittanceController {
  public:
   using Config = ControllerConfig;
@@ -723,15 +797,16 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceAdmittanceController {
   struct Inputs {
     TensorView desired_wrench{};      ///< Desired environment-on-robot wrench, N and Nm.
     TensorView external_wrench{};     ///< Measured environment-on-robot wrench, N and Nm.
-    TensorView feedforward_wrench{};  ///< N and Nm in Config::cartesian_frame.
+    TensorView feedforward_wrench{};  ///< Virtual drive in environment-on-robot sign, N and Nm.
     TensorView dt{};                  ///< Positive seconds, scalar or [batch_size].
   };
   struct Storage : ControllerOutputStorage {
     UnifiedForceAdmittanceStateStorage state{};
+    MutableTensorView command_twist{};  ///< Required zero-initialized [batch_size, 6].
   };
   struct Outputs {
     MutableTensorView commanded_acceleration{};
-    MutableTensorView commanded_twist{};
+    MutableTensorView commanded_twist{};  ///< Accepted interval TCP twist in task axes.
     MutableTensorView commanded_pose_offset{};
     MutableStatusView status{};
   };
@@ -754,7 +829,7 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceAdmittanceController {
   Result step(const Inputs& inputs, ExecutionContext context = {}) noexcept;
   Outputs outputs() const noexcept {
     return {storage_.command,
-            storage_.state.admittance.twist,
+            storage_.command_twist,
             storage_.state.admittance.pose_offset,
             storage_.status};
   }
@@ -767,11 +842,20 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceAdmittanceController {
   bool prepared_{false};
 };
 
+/** @brief Adds the Cartesian impedance wrench to the direct-force wrench.
+ *
+ * The force term follows CartesianForceController, including desired minus measured feedback,
+ * desired-wrench feedforward, and optional shaping. Use the same [batch_size,6] wrench format
+ * and robot-on-environment sign. Wrenches and the task Jacobian must share the axes selected by
+ * Config::cartesian_frame and the task point about which moments are taken.
+ * VariableCartesianUnifiedForceImpedanceController uses the same wrench convention.
+ */
 class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceImpedanceController {
  public:
   using Config = CompositeControllerConfig;
   struct Parameters {
     ParameterTensor stiffness_matrix{};
+    /** @brief Dimensionless ratios in ascending mass-normalized Cartesian frequency. */
     ParameterTensor damping_factors{};
     ForceControllerParameters force{};
   };
@@ -782,9 +866,9 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceImpedanceController {
     TensorView joint_velocity{};
     TensorView cartesian_mass_matrix{};
     TensorView jacobian{};
-    TensorView external_wrench{};
-    TensorView desired_wrench{};
-    TensorView feedforward_wrench{};
+    TensorView external_wrench{};     ///< Measured robot-on-environment wrench.
+    TensorView desired_wrench{};      ///< Robot-on-environment target and automatic feedforward.
+    TensorView feedforward_wrench{};  ///< Additional robot-on-environment feedforward.
     TensorView dt{};
   };
   struct Storage : ControllerOutputStorage {
@@ -792,7 +876,7 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceImpedanceController {
     UnifiedControllerScratchStorage scratch{};
   };
   struct Outputs {
-    MutableTensorView cartesian_wrench{};
+    MutableTensorView cartesian_wrench{};  ///< Combined robot-on-environment wrench command.
     MutableStatusView status{};
   };
 
@@ -830,6 +914,7 @@ class NVIDIA_SRL_CONTROLLERS_API VariableCartesianImpedanceController {
     ParameterTensor maximum_stiffness{};
     ParameterTensor minimum_stiffness{};
     ParameterTensor maximum_stiffness_rate{};
+    /** @brief Dimensionless ratios in ascending Cartesian frequency for the current stiffness. */
     ParameterTensor damping_factors{};
   };
   struct Inputs {
@@ -1045,7 +1130,14 @@ class NVIDIA_SRL_CONTROLLERS_API VariableCartesianImpedanceTorqueController {
   bool prepared_{false};
 };
 
-/** @brief Complete unified force/impedance to filtered joint-torque controller. */
+/** @brief Maps unified force/impedance to filtered joint torque, in Nm.
+ *
+ * Wrench ordering, units, and robot-on-environment signs follow
+ * CartesianUnifiedForceImpedanceController. Express the wrenches in Config::cartesian_frame
+ * about the point used by the task Jacobian. The controller maps the combined wrench through
+ * the Jacobian transpose, adds nullspace feedback and joint bias torque, and applies the final
+ * magnitude and slew-rate filter.
+ */
 class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceImpedanceTorqueController {
  public:
   using Config = CompositeControllerConfig;
@@ -1060,9 +1152,9 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianUnifiedForceImpedanceTorqueController 
     TensorView joint_mass_matrix{};
     TensorView jacobian{};
     TensorView joint_bias_torque{};
-    TensorView external_wrench{};
-    TensorView desired_wrench{};
-    TensorView feedforward_wrench{};
+    TensorView external_wrench{};     ///< Measured robot-on-environment wrench.
+    TensorView desired_wrench{};      ///< Robot-on-environment target and automatic feedforward.
+    TensorView feedforward_wrench{};  ///< Additional robot-on-environment feedforward.
     TensorView dt{};
   };
   using Storage = CartesianTorqueStorage<CartesianUnifiedForceImpedanceController::Storage>;
@@ -1384,11 +1476,12 @@ class NVIDIA_SRL_CONTROLLERS_API JointDamping {
   bool prepared_{false};
 };
 
-/** @brief Public joint damping double diagonalization; see the block catalog for units. */
+/** @brief Joint modal damping with strictly positive stiffness. */
 class NVIDIA_SRL_CONTROLLERS_API JointDampingDoubleDiagonalization {
  public:
   using Config = ControllerConfig;
   struct Parameters {
+    /** @brief Dimensionless ratios in ascending mass-normalized frequency. */
     ParameterTensor damping_factors{};
   };
   struct Inputs {
@@ -1571,11 +1664,12 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianDamping {
   bool prepared_{false};
 };
 
-/** @brief Public cartesian damping double diagonalization; see the block catalog for units. */
+/** @brief Cartesian modal damping with zero damping at zero frequency. */
 class NVIDIA_SRL_CONTROLLERS_API CartesianDampingDoubleDiagonalization {
  public:
   using Config = ControllerConfig;
   struct Parameters {
+    /** @brief Dimensionless ratios in ascending mass-normalized frequency. */
     ParameterTensor damping_factors{};
   };
   struct Inputs {
@@ -1619,7 +1713,21 @@ class NVIDIA_SRL_CONTROLLERS_API CartesianDampingDoubleDiagonalization {
   bool prepared_{false};
 };
 
-/** @brief Public cartesian damping factorization design; see the block catalog for units. */
+/**
+ * @brief Public cartesian damping factorization design; see the block catalog for units.
+ *
+ * Coordinate-factor heuristic D = sqrt(M) Z sqrt(K) + sqrt(K) Z sqrt(M),
+ * with Z = diag(damping_factors); these are not general modal damping ratios.
+ * Symmetry alone does not establish dissipativity. Reject a nonfinite, nonconvergent,
+ * or numerically indefinite result through InvalidInput | SafeMode and the configured
+ * zero/hold-last-valid policy. Numerical PSD accepts min(lambda) >= -eta max(abs(lambda))
+ * for the scaled spectrum, eta = 9 * 6 * epsilon / (1 - 6 * epsilon) in the selected dtype
+ * (about 6.44e-6 for float32, 1.20e-14 for float64), with no absolute floor.
+ * Accepted roundoff-sized negative eigenvalues are unchanged; zero damping is accepted.
+ * The wrench is D * velocity_error; stationary-reference damping uses error = -velocity.
+ * A held historical wrench has no dissipativity guarantee at the current velocity.
+ * Numerical rejection keeps Result OK; inspect row status even when step succeeds.
+ */
 class NVIDIA_SRL_CONTROLLERS_API CartesianDampingFactorizationDesign {
  public:
   using Config = ControllerConfig;
@@ -2013,6 +2121,7 @@ class NVIDIA_SRL_CONTROLLERS_API VariableCartesianUnifiedForceImpedanceControlle
     ParameterTensor maximum_stiffness{};
     ParameterTensor minimum_stiffness{};
     ParameterTensor maximum_stiffness_rate{};
+    /** @brief Dimensionless ratios in ascending mass-normalized frequency. */
     ParameterTensor damping_factors{};
     ParameterTensor proportional_gain{};
     ParameterTensor differentiator_gain{};

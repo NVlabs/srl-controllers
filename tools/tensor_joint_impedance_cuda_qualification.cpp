@@ -337,14 +337,21 @@ bool measure_case(const std::size_t batches,
     return false;
   }
   const std::vector<Scalar> position(batches * dimension, static_cast<Scalar>(0.1));
+  std::vector<Scalar> velocity(batches * dimension);
   const std::vector<Scalar> zeros(batches * dimension, static_cast<Scalar>(0));
   const std::vector<Scalar> mass_values =
       coupled_batched_matrix(batches, dimension, static_cast<Scalar>(2), static_cast<Scalar>(0.01));
   const std::vector<Scalar> stiffness_values =
       coupled_batched_matrix(batches, dimension, static_cast<Scalar>(8), static_cast<Scalar>(0.02));
-  const std::vector<Scalar> damping_values(dimension, static_cast<Scalar>(1));
+  std::vector<Scalar> damping_values(dimension);
+  for (std::size_t axis = 0; axis < dimension; ++axis) {
+    damping_values[axis] = static_cast<Scalar>(0.5 + 0.05 * axis);
+    for (std::size_t env = 0; env < batches; ++env) {
+      velocity[env * dimension + axis] = static_cast<Scalar>(0.025 * (1 + (env + axis) % 5));
+    }
+  }
   if (!position_error.copy_from_host(position, stream) ||
-      !velocity_error.copy_from_host(zeros, stream) ||
+      !velocity_error.copy_from_host(velocity, stream) ||
       !desired_acceleration.copy_from_host(zeros, stream) ||
       !mass.copy_from_host(mass_values, stream) ||
       !stiffness.copy_from_host(stiffness_values, stream) ||

@@ -34,6 +34,7 @@ def run(
     from _native_components import prepare_components
     from _parallel_common import (
         MotionMetrics,
+        apply_cartesian_pose_offset,
         capture_buffer_pointers,
         current_execution_context,
         flagged_rows,
@@ -274,8 +275,8 @@ def run(
             if steps == fault_step:
                 fault_seen.copy_(unsafe[0] & ~unsafe[1:].any())
             stopped |= unsafe
-            position, quaternion = math_utils.apply_delta_pose(
-                initial_position, initial_quaternion, state.pose_offset
+            position, quaternion = apply_cartesian_pose_offset(
+                torch, initial_position, initial_quaternion, state.pose_offset
             )
             pose_command[:, :3].copy_(position)
             pose_command[:, 3:].copy_(quaternion)

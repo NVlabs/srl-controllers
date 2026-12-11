@@ -295,7 +295,10 @@ class CompositeFixture {
     stiffness_ = diagonal(1, m, T{10});
     joint_stiffness_ = diagonal(1, n, T{1});
     joint_damping_ = diagonal(1, n, T{1});
-    damping_.assign(m, T{1});
+    damping_.resize(m);
+    for (std::size_t mode = 0; mode < m; ++mode) {
+      damping_[mode] = T{1} + static_cast<T>(mode) / static_cast<T>(m);
+    }
     lower_.assign(n, T{-100});
     upper_.assign(n, T{100});
     rate_.assign(n, T{1000});

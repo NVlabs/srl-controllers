@@ -339,6 +339,7 @@ def run(
     import torch
     from _parallel_common import (
         MotionMetrics,
+        apply_cartesian_pose_offset,
         capture_buffer_pointers,
         current_execution_context,
         flagged_rows,
@@ -850,8 +851,11 @@ def run(
                         dt,
                         execution_context,
                     )
-                    admittance_position, admittance_quaternion = math_utils.apply_delta_pose(
-                        initial_position, initial_quaternion, admittance.storage.state.pose_offset
+                    admittance_position, admittance_quaternion = apply_cartesian_pose_offset(
+                        torch,
+                        initial_position,
+                        initial_quaternion,
+                        admittance.storage.state.pose_offset,
                     )
                     position_error, orientation_error = math_utils.compute_pose_error(
                         observations["ee_position_b"],
@@ -865,7 +869,7 @@ def run(
                     if sim_steps == fault_step:
                         pose_error[0, 0] = float("nan")
                     pose_error[stopped_rows] = float("nan")
-                    velocity_error.add_(admittance.storage.state.twist)
+                    velocity_error.add_(admittance.twist)
                     desired_acceleration.copy_(admittance.output)
                 controller.step(
                     pose_error,

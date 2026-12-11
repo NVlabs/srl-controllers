@@ -34,6 +34,75 @@ def _axis_rotation(axis, angle):
     return np.eye(3) + np.sin(angle) * skew + (1 - np.cos(angle)) * skew @ skew
 
 
+def test_fixed_reference_pose_offset_uses_spatial_rotation(adapter):
+    torch = pytest.importorskip("torch")
+    apply_offset = importlib.import_module("_parallel_common").apply_cartesian_pose_offset
+    reference_position = np.array([[0.4, -0.2, 0.6], [0.1, 0.8, -0.3]])
+    reference_quaternion = np.tile([np.cos(0.5), np.sin(0.5), 0, 0], (2, 1))
+    offset = np.array([[0, 0, 0, 0, 0, 0.1], [0.01, 0, -0.03, 0, -1e-9, 0]])
+    position, quaternion = apply_offset(
+        torch,
+        torch.from_numpy(reference_position),
+        torch.from_numpy(reference_quaternion),
+        torch.from_numpy(offset),
+    )
+    np.testing.assert_array_equal(position.numpy()[0], reference_position[0])
+    np.testing.assert_allclose(position.numpy(), reference_position + offset[:, :3], atol=1e-15)
+    for index, (axis, angle) in enumerate([([0, 0, 1], 0.1), ([0, 1, 0], -1e-9)]):
+        actual = quaternion_pose(position[index], quaternion[index])[:3, :3]
+        expected = _axis_rotation(axis, angle) @ _axis_rotation([1, 0, 0], 1.0)
+        np.testing.assert_allclose(actual, expected, atol=1e-15)
+
+
+@pytest.mark.parametrize("attached", [False, True], ids=["base-aligned", "reference-attached"])
+def test_moving_reference_instantaneous_tcp_transport(attached):
+    reference_rate = np.array([0.2, 0.1, 0.8])
+    reference_velocity = np.array([0.12, -0.1, 0.21])
+    offset_rate = np.array([-0.3, 0.7, 0.1])
+    offset_velocity = np.array([0.02, -0.05, 0.1])
+    reference_start = _axis_rotation([0.63, 0.2, 0.7], 0.68)
+    offset_start = _axis_rotation([1, 0, 0], 1.0)
+    displacement = np.array([0.11, -0.22, 0.13])
+    reference_origin = np.array([0.5, 0.3, 0.2])
+
+    def pose(time):
+        reference = (
+            _axis_rotation(reference_rate.copy(), np.linalg.norm(reference_rate) * time)
+            @ reference_start
+        )
+        offset = (
+            _axis_rotation(offset_rate.copy(), np.linalg.norm(offset_rate) * time) @ offset_start
+        )
+        reference_tcp = reference_origin + time * reference_velocity
+        offset_tcp = displacement + time * offset_velocity
+        if attached:
+            return reference_tcp + reference @ offset_tcp, reference @ offset
+        return reference_tcp + offset_tcp, offset @ reference
+
+    axes = reference_start if attached else np.eye(3)
+    axes_rate = reference_rate if attached else np.zeros(3)
+    displacement_world = axes @ displacement
+    geometric_offset = axes @ offset_start @ axes.T
+    expected_linear = (
+        reference_velocity + np.cross(axes_rate, displacement_world) + axes @ (offset_velocity)
+    )
+    expected_angular = (
+        axes_rate + axes @ offset_rate + geometric_offset @ (reference_rate - axes_rate)
+    )
+    _, orientation_at_zero = pose(0.0)
+    errors = []
+    for dt in (0.01, 0.005, 0.0025):
+        p_before, r_before = pose(-dt)
+        p_after, r_after = pose(dt)
+        p_dot = (p_after - p_before) / (2 * dt)
+        skew = (r_after - r_before) @ orientation_at_zero.T / (2 * dt)
+        skew = 0.5 * (skew - skew.T)
+        omega = skew[[2, 0, 1], [1, 2, 0]]
+        errors.append(np.linalg.norm(np.r_[p_dot - expected_linear, omega - expected_angular]))
+    assert errors[2] < 0.27 * errors[1] < 0.27**2 * errors[0]
+    assert errors[2] < 1e-5
+
+
 def _origin(joint):
     transform = np.eye(4)
     origin = joint.find("origin")

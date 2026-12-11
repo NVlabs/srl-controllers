@@ -14,6 +14,7 @@
 #include <franka/robot.h>
 #include <franka/robot_state.h>
 #include <eigen3/Eigen/Core>
+#include <eigen3/Eigen/Geometry>
 
 #include <algorithm>
 #include <array>
@@ -343,6 +344,34 @@ inline bool valid_joint_torques(const Eigen::MatrixBase<Derived>& values) {
 inline bool state_is_finite(const franka::RobotState& state) {
   return all_finite(state.q) && all_finite(state.dq) && all_finite(state.tau_J_d) &&
          all_finite(state.O_T_EE) && all_finite(state.O_F_ext_hat_K);
+}
+
+inline bool force_impedance_state_is_finite(const franka::RobotState& state) {
+  return state_is_finite(state) && all_finite(state.EE_T_K);
+}
+
+/// Shift the SDK's base-axis wrench [force (N), moment (N m)] from K to EE.
+inline Eigen::Matrix<double, 6, 1> external_wrench_at_ee_in_base_axes(
+    const franka::RobotState& state) {
+  const Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::ColMajor>> o_t_ee(state.O_T_EE.data());
+  const Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::ColMajor>> ee_t_k(state.EE_T_K.data());
+  const Eigen::Vector3d ee_to_k_in_base_m = o_t_ee.topLeftCorner<3, 3>() * ee_t_k.block<3, 1>(0, 3);
+  Eigen::Matrix<double, 6, 1> wrench =
+      Eigen::Map<const Eigen::Matrix<double, 6, 1>>(state.O_F_ext_hat_K.data());
+  wrench.tail<3>() += ee_to_k_in_base_m.cross(wrench.head<3>());
+  return wrench;
+}
+
+/// Express the wrench at EE in EE axes for use with the end-effector body Jacobian.
+inline Eigen::Matrix<double, 6, 1> external_wrench_at_ee_in_ee_axes(
+    const franka::RobotState& state) {
+  const Eigen::Matrix<double, 6, 1> base_wrench = external_wrench_at_ee_in_base_axes(state);
+  const Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::ColMajor>> o_t_ee(state.O_T_EE.data());
+  const Eigen::Matrix3d ee_rotation_base = o_t_ee.topLeftCorner<3, 3>().transpose();
+  Eigen::Matrix<double, 6, 1> ee_wrench;
+  ee_wrench.head<3>() = ee_rotation_base * base_wrench.head<3>();
+  ee_wrench.tail<3>() = ee_rotation_base * base_wrench.tail<3>();
+  return ee_wrench;
 }
 
 template <typename Derived>

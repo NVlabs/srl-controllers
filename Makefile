@@ -238,6 +238,7 @@ check_public_api:
 	python3 tools/generate_public_blocks.py --check
 	python3 tools/generate_equation_api.py --check
 	python3 tools/verify_cuda_python_tests.py --self-test
+	python3 tools/verify_modal_damping_tests.py --self-test
 
 check_cpplint:
 	python3 -m cpplint --recursive --quiet $(CPPLINT_DIRS)

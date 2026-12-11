@@ -62,6 +62,47 @@ measured post-motion target. Synthetic offline
 Rizon test fixtures use nominal model limit tables; a simulator run requires explicitly supplied
 limits copied from the paired robot. The simulator never connects to obtain them.
 
+## Example wrench mappings
+
+The [public wrench conventions](public-controller-api.md#wrench-conventions) define the controller
+input signs and the six-component order `[Fx, Fy, Fz, Mx, My, Mz]` in N and N·m.
+The table describes the values the examples supply to the controllers.
+
+| Path | Input source | Sign and filtering | Expression axes | Wrench reference and task point |
+|---|---|---|---|---|
+| Franka [base force/impedance](../examples/franka/franka_cartesian_force_impedance_controller.cpp) and [force tank](../examples/franka/franka_cartesian_force_impedance_controller_with_tank.cpp) | `O_F_ext_hat_K` | Shift the moment from stiffness frame K to EE, retaining the robot-on-environment force sign. | Base O | Wrench and task Jacobian both at the EE origin. |
+| Franka [EE force/impedance](../examples/franka/franka_cartesian_force_impedance_controller_in_ee.cpp) | `O_F_ext_hat_K` | Shift the moment from K to EE, then rotate force and moment into EE axes. The robot-on-environment force sign is preserved. | Live EE | Wrench and body Jacobian both at the EE origin. |
+| Franka [FR3 and Panda admittance](../examples/franka/franka_cartesian_admittance_controller.cpp) | `O_F_ext_hat_K` | The [shared helper](../examples/franka/franka_admittance.hpp) filters at 7 Hz and negates all six components for the environment-on-robot input. | Base O | Moment remains about K. FR3 tracks the EE motion with a torque controller. Panda sends the EE pose command. |
+| Flexiv/Rizon [force/impedance](../examples/rizon/rizon_workspaces.hpp) | The [state reader](../examples/rizon/rizon_utils.hpp) copies `ext_wrench_in_world` and `ext_wrench_in_tcp` component for component. | Pass through the selected estimate. The target ramps to `−15 N` along world Z or `+10 N` along TCP Z. | World or live TCP | Both estimates are documented about the TCP. The workspace uses the TCP Jacobian in the selected axes. |
+| Flexiv/Rizon [plain admittance](../examples/rizon/rizon_workspaces.hpp) | `ext_wrench_in_world` | A 7 Hz filter seeded by the first measurement retains the sign. | World | Wrench about the TCP. The command is a world-frame TCP pose. |
+| UR [plain admittance](../examples/ur/cartesian_admittance_controller.cpp) | RTDE `actual_TCP_force` | A 5 Hz filter retains the sign for the disturbance input. | Base | Wrench about the TCP. The command is a base-frame TCP pose. |
+| UR [unified admittance](../examples/ur/cartesian_unified_force_admittance_controller.cpp) | RTDE `actual_TCP_force` and a ramped robot-force target | The 5 Hz measurement filter retains the sign. Negating the robot-force target gives a desired external Z force ramping to `+10 N` in the base variant or `−10 N` in the EE variant before shaping. | The base variant constructs the desired wrench and shapes both wrenches in base axes. The EE variant rotates the filtered measurement from base into live TCP axes and constructs the desired negative Z wrench directly in those axes. It shapes both wrenches there, then rotates both into base axes for integration. | The wrench and task pose are at the TCP throughout. |
+| Isaac Lab Franka and Rizon force/impedance and Franka tank | `ContactSensor.data.net_forces_w` in the [single-arm runner](../examples/isaaclab/_single_arm_parallel.py) | Rotate world forces without negating. | Base for base force/impedance and tank. Live EE for EE force/impedance. | Contact forces on the configured body. The controller uses the task Jacobian. |
+| Isaac Lab Franka, Rizon, and UR admittance | `ContactSensor.data.net_forces_w` in the [single-arm runner](../examples/isaaclab/_single_arm_parallel.py) for FR3 and the [pose runner](../examples/isaaclab/_pose_parallel.py) for Panda, Rizon, and UR. | Filter the force. Franka negates it, and Rizon and UR retain the filtered sign. UR unified uses the same desired external Z signs as its hardware profiles. | World forces rotate into base axes. UR unified base constructs the desired wrench and shapes both wrenches in base axes. UR unified EE rotates the filtered measurement from base into live TCP axes and constructs the desired negative Z wrench directly in those axes. It shapes both wrenches there, then rotates both into base axes for integration. | Contact forces on the configured body. The pose controller uses the EE or TCP task point. |
+
+The Franka audit cites the [libfranka 0.15 RobotState reference](https://frankarobotics.github.io/libfranka/0.15.0/structfranka_1_1RobotState.html),
+which defines `O_F_ext_hat_K` with robot-on-environment sign. The candidate defaults to
+libfranka 0.21.3. The [pinned Flexiv RDK 1.9.1 header](https://github.com/flexivrobotics/flexiv_rdk/blob/5707121ffadc5a1577c5e0eabf2afa20b9842acb/include/flexiv/rdk/data.hpp#L285-L299)
+describes both estimates as wrenches applied **on** the TCP. The direct-force API describes its
+input as the wrench the robot applies **to** the environment. The Rizon direct-force workspace
+passes those estimates through as supplied. Their physical sign correspondence is unverified by
+this audit. The [UR guide](../examples/ur/README.md) describes workcell sign verification for RTDE.
+
+The [canonical Isaac launchers](../examples/isaaclab/_canonical_launcher.py) configure contact
+sensing on `fr3_hand`, `panda_hand`, `flange` for Rizon, and `wrist_3_link` for UR.
+These are sensed bodies. The adapter copies the three force components and fills the moment
+channels with zeros, with no moment transport. In particular, the [UR kinematics](../examples/isaaclab/_parallel_common.py)
+account for the flange-to-TCP offset and shift the Jacobian to the controller TCP. The force buffer
+still represents the configured body's contact force.
+
+Hardware-free tests exercise the public force and admittance calculations, both Franka admittance
+helper traces, the Franka tank's raw force term, the Rizon pose state reader and both force
+workspace frames, and the resolved UR profiles. The Rizon plain-admittance workspace test supplies
+opposite X forces in world and TCP axes and checks that the selected positive world X force
+produces positive commanded world X motion. The libfranka callbacks, model-backed Rizon reader,
+UR RTDE loops, and Isaac contact buffers are documented from source. Physical vendor sign
+verification requires a measurement with a known applied load and reference point.
+
 ## Runtime model support
 
 | Family | Configuration support | Simulator assets / model boundary |
@@ -78,6 +119,16 @@ URDF's 180-degree `base_link`-to-`base` rotation. UR mass/inertia comes from the
 Isaac Sim USD without a companion inertia override. Native parameters and torque filtering
 remain those of the hardware example. See the
 [frame adapter contract](../examples/isaaclab/README.md#frame-and-plant-adapters).
+
+For FR3 and Panda/FER force/impedance profiles, the Isaac kinematic TCP uses the resolved link
+pose with an identity body-to-TCP transform. The Jacobian shifts from the PhysX centre of mass
+to that TCP. The contact sensor targets the preferred hand body independently of the
+`link8` or `link7` kinematic fallback. The runner expresses contact net force in robot-root
+axes for the base and tank profiles and rotates it into controller EE axes for the EE profile.
+The observation fills the moment channels with zeros. Physical contact moments and the
+libfranka K-to-EE lever arm are outside this observation model. Correspondence between the
+asset TCP and the configured hardware EE remains unverified, including with a kinematic fallback.
+[Franka wrench and Jacobian conventions](../examples/franka/README.md#forceimpedance-wrench-and-jacobian)
 
 ## Verification layers
 

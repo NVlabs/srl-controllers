@@ -129,6 +129,7 @@ Result apply_cartesian_admittance_controller_parameters_cuda(const ParameterSetV
 Result reset_cartesian_admittance_controller_cuda(std::size_t num_envs,
                                                   StateView& state,
                                                   const TensorView& reset_mask,
+                                                  const MutableTensorView& command_twist,
                                                   MutableStatusView status);
 Result step_cartesian_admittance_controller_cuda(const TensorView& external_wrench,
                                                  const TensorView& feedforward_wrench,
@@ -137,6 +138,7 @@ Result step_cartesian_admittance_controller_cuda(const TensorView& external_wren
                                                  StatusView parameter_status,
                                                  StateView& state,
                                                  const MutableTensorView& commanded_acceleration,
+                                                 const MutableTensorView& command_twist,
                                                  MutableStatusView status);
 Result apply_variable_cartesian_stiffness_parameters_cuda(const ParameterSetView& parameters,
                                                           std::size_t num_envs,
@@ -174,6 +176,8 @@ Result reset_cartesian_force_controller_cuda(std::size_t num_envs,
                                              StateView& state,
                                              const TensorView& reset_mask,
                                              MutableStatusView status);
+struct ForceAuthorityStep;
+
 Result step_cartesian_force_controller_cuda(const TensorView& external_wrench,
                                             const TensorView& desired_wrench,
                                             const TensorView& feedforward_wrench,
@@ -184,7 +188,8 @@ Result step_cartesian_force_controller_cuda(const TensorView& external_wrench,
                                             StatusView parameter_status,
                                             StateView& state,
                                             const MutableTensorView& commanded_wrench,
-                                            MutableStatusView status);
+                                            MutableStatusView status,
+                                            const ForceAuthorityStep* authority);
 Result combine_cartesian_wrench_sum_cuda(const TensorView& left_wrench,
                                          StatusView left_status,
                                          const TensorView& right_wrench,

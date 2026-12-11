@@ -393,7 +393,7 @@ def test_all_native_companions_match_independent_single_rows(
 
 
 @pytest.mark.parametrize("model", ["fr3", "panda"])
-def test_admittance_trace_matches_unchanged_hardware_helper(companion_modules, model):
+def test_admittance_trace_matches_hardware_helper(companion_modules, model):
     """Compare native inputs, outputs and integration history with the actual C++ helper."""
     build = os.environ.get("CONTROLLERS_ORACLE_BUILD")
     if not build:
@@ -429,14 +429,15 @@ def test_admittance_trace_matches_unchanged_hardware_helper(companion_modules, m
             wrench,
             controller.output,
             state.twist,
+            controller.twist,
             state.pose_offset,
             state.pose_previous_signal,
             state.twist_previous_signal,
             controller.storage.output.safety.last_valid_output,
         )
         actual = np.concatenate([runtime.numpy(v).ravel() for v in vectors])
-        np.testing.assert_allclose(actual, expected[:42], atol=1e-12, rtol=1e-12)
-        np.testing.assert_array_equal(runtime.numpy(controller.status), expected[42:43])
+        np.testing.assert_allclose(actual, expected[:48], atol=1e-12, rtol=1e-12)
+        np.testing.assert_array_equal(runtime.numpy(controller.status), expected[48:49])
 
 
 @pytest.mark.parametrize(
@@ -447,7 +448,7 @@ def test_admittance_trace_matches_unchanged_hardware_helper(companion_modules, m
         "cartesian_unified_force_admittance_controller_in_ee",
     ],
 )
-def test_ur_admittance_values_and_branch_damping_from_source(companion_modules, target):
+def test_ur_admittance_values_and_branch_damping_from_source(companion_modules, target) -> None:
     profiles, factory = companion_modules
     source = (ROOT / f"examples/ur/{target.removesuffix('_in_ee')}.cpp").read_text()
     p = profiles.hardware_profile(target, "ur5e")
@@ -481,6 +482,8 @@ def test_ur_admittance_values_and_branch_damping_from_source(companion_modules, 
     for name in ("acceleration_limit", "twist_limit", "pose_limit"):
         assert getattr(parts.controller.parameters, name) is None
     if unified:
+        assert p.target_force_n == (-10.0 if ee else 10.0)
+        assert p.force_reference_frame == ("end_effector" if ee else "robot_base")
         assert p.force_proportional == _literal_array(source, "proportional_gain")
         assert parts.controller.parameters.force.integral_lower_limit is None
         assert parts.controller.parameters.force.integral_upper_limit is None

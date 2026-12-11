@@ -252,6 +252,7 @@ Result apply_cartesian_admittance_controller_parameters(const ParameterSetView& 
 Result reset_cartesian_admittance_controller(std::size_t num_envs,
                                              StateView& state,
                                              const TensorView& reset_mask,
+                                             const MutableTensorView& command_twist,
                                              MutableStatusView status);
 Result step_cartesian_admittance_controller(const TensorView& external_wrench,
                                             const TensorView& feedforward_wrench,
@@ -260,6 +261,7 @@ Result step_cartesian_admittance_controller(const TensorView& external_wrench,
                                             StatusView parameter_status,
                                             StateView& state,
                                             const MutableTensorView& commanded_acceleration,
+                                            const MutableTensorView& command_twist,
                                             MutableStatusView status);
 
 PrepareResult prepare_operational_space_controller(const TensorView& cartesian_pose_error,
@@ -438,6 +440,8 @@ Result reset_cartesian_force_controller(std::size_t num_envs,
                                         StateView& state,
                                         const TensorView& reset_mask,
                                         MutableStatusView status);
+struct ForceAuthorityStep;
+
 Result step_cartesian_force_controller(const TensorView& external_wrench,
                                        const TensorView& desired_wrench,
                                        const TensorView& feedforward_wrench,
@@ -448,7 +452,8 @@ Result step_cartesian_force_controller(const TensorView& external_wrench,
                                        StatusView parameter_status,
                                        StateView& state,
                                        const MutableTensorView& commanded_wrench,
-                                       MutableStatusView status);
+                                       MutableStatusView status,
+                                       const ForceAuthorityStep* authority = nullptr);
 
 }  // namespace tensor
 }  // namespace detail

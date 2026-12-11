@@ -19,7 +19,10 @@ import pytest
 
 # NVIDIA
 from nvidia.srl.controllers import (
+    STATUS_INVALID_DT,
     STATUS_INVALID_PARAMETER,
+    STATUS_NON_FINITE_INPUT,
+    STATUS_OUTPUT_HELD,
     STATUS_SAFE_MODE,
     STATUS_SATURATION,
     AdmittanceState,
@@ -51,6 +54,7 @@ from nvidia.srl.controllers import (
     ControllerConfig,
     Device,
     DType,
+    ForceAuthorityInputs,
     ForceControllerParameters,
     ForceControllerState,
     ForceErrorPidParameters,
@@ -68,6 +72,7 @@ from nvidia.srl.controllers import (
     OperationalSpaceMassStorage,
     OperationalSpaceParameters,
     OutputStorage,
+    SafeOutputPolicy,
     SafetyState,
     StaticCartesianImpedanceController,
     StaticCartesianImpedanceParameters,
@@ -221,7 +226,9 @@ def _admittance_controller(
             cartesian_frame=CartesianFrame.ROBOT_BASE,
         ),
         parameters,
-        CartesianAdmittanceStorage(output=output, state=state),
+        CartesianAdmittanceStorage(
+            output=output, state=state, command_twist=zeros((batch_size, 6))
+        ),
     )
     return controller, output
 
@@ -1171,6 +1178,425 @@ def test_every_controller_executes_through_the_public_lifecycle() -> None:
     np.testing.assert_allclose(variable_output.command, zeros6)
 
 
+@pytest.mark.parametrize(
+    "measured_force_n, expected_command_n",
+    [(1.0, 1.0), (1.25, 0.5), (-1.0, 5.0)],
+    ids=["at-target", "above-target", "opposite-sign"],
+)
+def test_direct_force_preserves_robot_on_environment_feedback_sign(
+    measured_force_n: float, expected_command_n: float
+) -> None:
+    config = ControllerConfig(
+        device=Device.CPU,
+        dtype=DType.FLOAT64,
+        batch_size=1,
+        cartesian_frame=CartesianFrame.ROBOT_BASE,
+        use_shaping_function=False,
+    )
+    proportional_gain = np.zeros(6)
+    proportional_gain[2] = 2.0
+    parameters = replace(_force_parameters(), proportional_gain=shared(proportional_gain))
+    output = _output_storage(1, 6)
+    controller = CartesianForceController(
+        config, parameters, CartesianForceStorage(output=output, state=_force_state(1))
+    )
+    controller.reset()
+
+    zero = np.zeros((1, 6))
+    external_wrench = zero.copy()
+    external_wrench[0, 2] = measured_force_n
+    desired_wrench = zero.copy()
+    desired_wrench[0, 2] = 1.0
+    expected = zero.copy()
+    expected[0, 2] = expected_command_n
+    controller.step(external_wrench, desired_wrench, zero, zero, np.array([0.01]))
+
+    assert int(output.status[0]) == 0
+    np.testing.assert_allclose(output.command, expected, rtol=0.0, atol=1.0e-12)
+
+
+def _force_authority_fixture(
+    runtime: Any,
+    dtype: Any,
+    batch: int,
+    *,
+    seed: float = 0.4,
+    parameters: ForceControllerParameters | None = None,
+) -> tuple[CartesianForceController, CartesianForceStorage]:
+    config = ControllerConfig(
+        device=runtime.device,
+        dtype=DType.FLOAT32 if dtype is np.float32 else DType.FLOAT64,
+        batch_size=batch,
+        cartesian_frame=CartesianFrame.ROBOT_BASE,
+        use_shaping_function=True,
+        safe_output_policy=SafeOutputPolicy.HOLD_LAST_VALID,
+        max_hold_steps=3,
+    )
+    zeros = lambda: runtime.zeros((batch, 6), dtype)
+    storage = CartesianForceStorage(
+        output=OutputStorage(
+            command=zeros(),
+            parameter_status=runtime.zeros(batch, np.uint64),
+            status=runtime.zeros(batch, np.uint64),
+            safety=SafetyState(
+                last_valid_output=zeros(),
+                valid_mask=runtime.zeros(batch, np.bool_),
+                hold_count=runtime.zeros(batch, np.uint64),
+            ),
+        ),
+        state=ForceControllerState(
+            differentiator_previous_error=zeros(),
+            differentiator_initialized=runtime.zeros(batch, np.bool_),
+            integrator_previous_error=zeros(),
+            integrated_error=zeros(),
+            integrator_initialized=runtime.zeros(batch, np.bool_),
+        ),
+    )
+    if parameters is None:
+        parameters = ForceControllerParameters(
+            shared(np.zeros(6, dtype=dtype)),
+            shared(np.zeros(6, dtype=dtype)),
+            shared(np.ones(6, dtype=dtype)),
+            shared(np.full(6, seed, dtype=dtype)),
+            shared(np.full(6, 2, dtype=dtype)),
+            shared(np.ones(6, dtype=dtype)),
+        )
+    controller = CartesianForceController(
+        config, runtime.tree(parameters), storage, runtime.context
+    )
+    controller.reset(context=runtime.context)
+    return controller, storage
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_force_authority_zero_shaping_for_100_intervals(runtime: Any, dtype: Any) -> None:
+    controller, storage = _force_authority_fixture(runtime, dtype, 2, seed=0)
+    zero = runtime.zeros((2, 6), dtype)
+    desired = runtime.array(np.ones((2, 6), dtype=dtype))
+    pose = runtime.array(np.full((2, 6), 3, dtype=dtype))
+    dt = runtime.array(np.full(2, 0.01, dtype=dtype))
+    for _ in range(101):
+        controller.step_with_authority(
+            zero, desired, zero, pose, dt, ForceAuthorityInputs(), runtime.context
+        )
+        np.testing.assert_array_equal(runtime.numpy(storage.output.command), 0)
+        np.testing.assert_array_equal(runtime.numpy(storage.state.integrated_error), 0)
+        np.testing.assert_array_equal(runtime.numpy(storage.output.status), 0)
+    np.testing.assert_array_equal(runtime.numpy(storage.state.integrator_previous_error), 0)
+    np.testing.assert_array_equal(runtime.numpy(storage.state.differentiator_previous_error), 1)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "hold", ["partial-shaping", "zero-shaping", "contact", "limit", "override"]
+)
+def test_force_authority_transfer(runtime: Any, dtype: Any, hold: str) -> None:
+    controller, storage = _force_authority_fixture(runtime, dtype, 2)
+    zero = runtime.zeros((2, 6), dtype)
+    desired = runtime.array(np.ones((2, 6), dtype=dtype))
+    dt = runtime.array(np.full(2, 0.01, dtype=dtype))
+    unrestricted = ForceAuthorityInputs()
+    tolerance = 2e-6 if dtype is np.float32 else 1e-12
+
+    def tick(authority: ForceAuthorityInputs = unrestricted, pose: Any = zero) -> None:
+        controller.step_with_authority(zero, desired, zero, pose, dt, authority, runtime.context)
+        np.testing.assert_array_equal(runtime.numpy(storage.output.status), 0)
+
+    def assert_row(row: int, integral: float, command: float, sample: float) -> None:
+        np.testing.assert_allclose(
+            runtime.numpy(storage.state.integrated_error)[row], integral, atol=tolerance, rtol=0
+        )
+        np.testing.assert_allclose(
+            runtime.numpy(storage.output.command)[row], command, atol=tolerance, rtol=0
+        )
+        np.testing.assert_array_equal(
+            runtime.numpy(storage.state.integrator_previous_error)[row], sample
+        )
+
+    tick()
+    assert_row(0, 0.4, 1.4, 1)
+    pose_host = np.zeros((2, 6), dtype=dtype)
+    pose = zero
+    authority = unrestricted
+    limited_seed = 0.4
+    held_request = 1.4
+    if hold in ("partial-shaping", "zero-shaping"):
+        pose_host[0] = 1.5 if hold == "partial-shaping" else 3
+        pose = runtime.array(pose_host)
+        held_request = 0.7 if hold == "partial-shaping" else 0
+    elif hold == "contact":
+        authority = ForceAuthorityInputs(contact_active=runtime.array(np.array([False, True])))
+        held_request = 0
+    else:
+        gate = runtime.array(np.broadcast_to([[False], [True]], (2, 6)).copy())
+        authority = ForceAuthorityInputs(integration_allowed=gate)
+        applied = np.minimum(runtime.numpy(storage.output.command)[0], 1.2)
+        np.testing.assert_allclose(applied, 1.2, atol=tolerance, rtol=0)
+        if hold == "override":
+            limited_seed, held_request = 0.2, 1.2
+            tick(
+                replace(
+                    authority,
+                    integral_override=runtime.array(np.full((2, 6), limited_seed, dtype=dtype)),
+                    integral_override_mask=runtime.array(np.array([True, False])),
+                ),
+                pose,
+            )
+            assert_row(0, 0.2, 1.2, 0)
+    tick(authority, pose)
+    assert_row(0, limited_seed, held_request, 0)
+    progress = 0.42 if hold == "override" else 0.41
+    assert_row(1, progress, 1 + progress, 1)
+    for _ in range(3):
+        tick(authority, pose)
+        assert_row(0, limited_seed, held_request, 0)
+    controller.reset(runtime.array(np.array([False, True])), runtime.context)
+    tick()
+    assert_row(0, limited_seed + 0.005, 1 + limited_seed + 0.005, 1)
+    assert_row(1, 0.4, 1.4, 1)
+    tick()
+    assert_row(1, 0.41, 1.41, 1)
+
+    # Method switches reset both histories. Zero error isolates the legacy seed.
+    controller.reset(context=runtime.context)
+    controller.step(desired, desired, zero, zero, dt, runtime.context)
+    assert_row(0, 0.4, 1.0, 0)
+    controller.step(desired, desired, zero, zero, dt, runtime.context)
+    assert_row(0, 0.4, 1.4, 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_force_authority_direction_selection_and_dense_gains(runtime: Any, dtype: Any) -> None:
+    batch = 6
+    zeros = np.zeros((batch, 6), dtype=dtype)
+    zero = runtime.array(zeros)
+    dt = runtime.array(np.full(batch, 0.01, dtype=dtype))
+    desired = runtime.array(
+        np.ascontiguousarray(np.broadcast_to([1, 2, 0, 0, 0, 0], (batch, 6)), dtype=dtype)
+    )
+    feedforward = runtime.array(
+        np.ascontiguousarray(np.broadcast_to([3, 4, 0, 0, 0, 0], (batch, 6)), dtype=dtype)
+    )
+    select = np.ones((batch, 6), dtype=np.bool_)
+    select[:, 0] = False
+    direction = runtime.array(select)
+    parameters = ForceControllerParameters(
+        shared(np.zeros(6, dtype=dtype)),
+        shared(np.zeros(6, dtype=dtype)),
+        shared(np.zeros(6, dtype=dtype)),
+        shared(np.asarray([0, 0.4, 0, 0, 0, 0], dtype=dtype)),
+        shared(np.full(6, 2, dtype=dtype)),
+        shared(np.ones(6, dtype=dtype)),
+    )
+    controller, storage = _force_authority_fixture(runtime, dtype, batch, parameters=parameters)
+    authority = ForceAuthorityInputs(direction_mask=direction)
+    controller.step_with_authority(zero, desired, feedforward, zero, dt, authority, runtime.context)
+    np.testing.assert_array_equal(
+        runtime.numpy(storage.output.command), np.broadcast_to([0, 6, 0, 0, 0, 0], (batch, 6))
+    )
+
+    kp = np.zeros((6, 6), dtype=dtype)
+    kp[0, 1], kp[1, 0] = 7, 2
+    kd = np.zeros((batch, 6, 6), dtype=dtype)
+    kd[:, 1, 0] = np.arange(1, batch + 1)
+    ki = np.eye(6, dtype=dtype)
+    ki[0, 1] = 3
+    parameters = replace(
+        parameters,
+        proportional_gain=shared(kp),
+        differentiator_gain=per_batch(kd),
+        integral_gain=shared(ki),
+    )
+    controller.apply_parameters(runtime.tree(parameters), runtime.context)
+    controller.reset(context=runtime.context)
+    controller.step_with_authority(zero, desired, feedforward, zero, dt, authority, runtime.context)
+    np.testing.assert_allclose(runtime.numpy(storage.output.command)[:, :2], [[0, 8.4]] * batch)
+    measured = zeros.copy()
+    measured[:, 0] = -1
+    measured[:, 2] = -1
+    external = runtime.array(measured)
+    controller.step_with_authority(
+        external, desired, feedforward, zero, dt, authority, runtime.context
+    )
+    np.testing.assert_allclose(
+        runtime.numpy(storage.output.command)[:, 1], 10.4 + 100 * np.arange(1, batch + 1)
+    )
+    np.testing.assert_array_equal(runtime.numpy(storage.output.command)[:, 0], 0)
+    np.testing.assert_allclose(
+        runtime.numpy(storage.state.integrated_error)[:, 1:3], [[0.4, 0.005]] * batch
+    )
+    np.testing.assert_array_equal(runtime.numpy(storage.state.integrator_previous_error)[:, :2], 0)
+    np.testing.assert_array_equal(
+        runtime.numpy(storage.state.differentiator_previous_error)[:, :2], 2
+    )
+    controller.step_with_authority(
+        external, desired, feedforward, zero, dt, ForceAuthorityInputs(), runtime.context
+    )
+    np.testing.assert_allclose(
+        runtime.numpy(storage.state.integrated_error)[:, :3], [[0.01, 0.41, 0.015]] * batch
+    )
+    np.testing.assert_allclose(
+        runtime.numpy(storage.output.command)[:, :2], [[19.24, 10.41]] * batch
+    )
+
+    # Rank two with explicit per-batch batching at B=6 is diagonal.
+    diagonal = np.zeros((batch, 6), dtype=dtype)
+    diagonal[:, 1] = np.arange(1, batch + 1)
+    controller.apply_parameters(
+        runtime.tree(replace(parameters, proportional_gain=per_batch(diagonal))), runtime.context
+    )
+    controller.reset(context=runtime.context)
+    controller.step(zero, desired, feedforward, zero, dt, runtime.context)
+    np.testing.assert_array_equal(
+        runtime.numpy(storage.output.command)[:, 1], 6 + 2 * np.arange(1, batch + 1)
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "veto", ["contact", "direction", "zero-shaping", "partial-shaping", "invalid-shaping"]
+)
+def test_force_authority_fault_cache_veto(runtime: Any, dtype: Any, veto: str) -> None:
+    controller, storage = _force_authority_fixture(runtime, dtype, 2)
+    zero = runtime.zeros((2, 6), dtype)
+    desired = runtime.array(np.ones((2, 6), dtype=dtype))
+    dt = runtime.array(np.full(2, 0.01, dtype=dtype))
+    invalid_dt = runtime.array(np.array([0, 0.01], dtype=dtype))
+    default = ForceAuthorityInputs()
+    controller.step_with_authority(zero, desired, zero, zero, dt, default, runtime.context)
+    snapshots = {
+        name: runtime.numpy(value)[0].copy() for name, value in vars(storage.state).items()
+    }
+    pose = np.zeros((2, 6), dtype=dtype)
+    authority = default
+    if veto == "contact":
+        authority = replace(default, contact_active=runtime.array(np.array([False, True])))
+    elif veto == "direction":
+        mask = np.ones((2, 6), dtype=np.bool_)
+        mask[0, 0] = False
+        authority = replace(default, direction_mask=runtime.array(mask))
+    else:
+        pose[0, 0] = {"zero-shaping": 3, "partial-shaping": 1.5, "invalid-shaping": np.nan}[veto]
+    all_vetoed = veto in ("contact", "invalid-shaping")
+    expected = np.array([0] + [0 if all_vetoed else 1.4] * 5)
+    for count, current_authority, current_pose in (
+        (1, authority, runtime.array(pose)),
+        (2, default, zero),
+    ):
+        controller.step_with_authority(
+            zero, desired, zero, current_pose, invalid_dt, current_authority, runtime.context
+        )
+        np.testing.assert_allclose(runtime.numpy(storage.output.command)[0], expected)
+        np.testing.assert_allclose(
+            runtime.numpy(storage.output.safety.last_valid_output)[0], expected
+        )
+        assert runtime.numpy(storage.output.safety.hold_count)[0] == count
+        status = STATUS_INVALID_DT | STATUS_SAFE_MODE
+        if not all_vetoed:
+            status |= STATUS_OUTPUT_HELD
+        if veto == "invalid-shaping" and count == 1:
+            status |= STATUS_NON_FINITE_INPUT
+        np.testing.assert_array_equal(runtime.numpy(storage.output.status), [status, 0])
+        for name, before in snapshots.items():
+            np.testing.assert_array_equal(runtime.numpy(getattr(storage.state, name))[0], before)
+    controller.step_with_authority(zero, desired, zero, zero, dt, default, runtime.context)
+    np.testing.assert_allclose(runtime.numpy(storage.output.safety.last_valid_output)[0], 1.41)
+    np.testing.assert_array_equal(runtime.numpy(storage.output.safety.hold_count), 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_force_authority_override_validation_and_raw_overflow(runtime: Any, dtype: Any) -> None:
+    kp = np.zeros(6, dtype=dtype)
+    ki = np.full(6, 0.125, dtype=dtype)
+    parameters = ForceControllerParameters(
+        shared(kp),
+        shared(kp),
+        shared(ki),
+        shared(kp),
+        shared(np.full(6, 2, dtype=dtype)),
+        shared(np.ones(6, dtype=dtype)),
+    )
+    controller, storage = _force_authority_fixture(runtime, dtype, 2, parameters=parameters)
+    zero = runtime.zeros((2, 6), dtype)
+    dt = runtime.array(np.full(2, 0.01, dtype=dtype))
+    default = ForceAuthorityInputs()
+    row_mask = runtime.array(np.array([True, False]))
+    max_value = float(np.finfo(dtype).max)
+    seed = np.full((2, 6), (1 - 1 / 1024) * max_value, dtype=dtype)
+    seed[1] = np.nan  # Inactive override values are ignored.
+    override = ForceAuthorityInputs(
+        integral_override=runtime.array(seed), integral_override_mask=row_mask
+    )
+    initial_error = np.zeros((2, 6), dtype=dtype)
+    initial_error[0] = max_value / 4
+    desired = runtime.array(initial_error)
+    controller.step_with_authority(zero, desired, zero, zero, dt, override, runtime.context)
+    np.testing.assert_array_equal(runtime.numpy(storage.state.integrated_error)[0], seed[0])
+    np.testing.assert_array_equal(runtime.numpy(storage.output.status), 0)
+    controller.step_with_authority(zero, desired, zero, zero, dt, default, runtime.context)
+    # Above was the first eligible tick after the override. Its half step already overflows.
+    status = STATUS_NON_FINITE_INPUT | STATUS_SAFE_MODE | STATUS_OUTPUT_HELD
+    np.testing.assert_array_equal(runtime.numpy(storage.output.status), [status, 0])
+
+    controller.reset(context=runtime.context)
+    contact = runtime.array(np.array([False, True]))
+    controller.step_with_authority(
+        zero, desired, zero, zero, dt, replace(override, contact_active=contact), runtime.context
+    )
+    np.testing.assert_array_equal(runtime.numpy(storage.state.integrated_error)[0], seed[0])
+    np.testing.assert_array_equal(runtime.numpy(storage.output.command)[0], 0)
+
+    # Initialize with a large seed and a full previous integration sample.
+    controller.apply_parameters(
+        runtime.tree(replace(parameters, initial_output=shared(seed[0].copy()))), runtime.context
+    )
+    controller.reset(context=runtime.context)
+    controller.step_with_authority(zero, desired, zero, zero, dt, default, runtime.context)
+    snapshots = {name: runtime.numpy(value).copy() for name, value in vars(storage.state).items()}
+    before = runtime.numpy(storage.output.command).copy()
+    status_before = runtime.numpy(storage.output.status).copy()
+    invalid = [
+        replace(override, integral_override_mask=None),
+        replace(override, integral_override=None),
+        replace(default, contact_active=storage.state.integrator_initialized),
+        replace(override, integral_override=storage.output.command),
+        replace(default, direction_mask=runtime.zeros((2, 5), np.bool_)),
+        replace(default, direction_mask=runtime.zeros((2, 6), np.uint64)),
+    ]
+    if runtime.device is Device.CPU:
+        invalid.append(replace(default, direction_mask=np.ones((2, 12), dtype=bool)[:, ::2]))
+        # The read view begins inside writable storage and crosses the batch boundary.
+        overlap = storage.output.command.view(np.uint8).reshape(-1)[1:13].reshape(2, 6).view(bool)
+        invalid.append(replace(default, direction_mask=overlap))
+    else:
+        invalid.append(replace(default, direction_mask=np.ones((2, 6), dtype=bool)))
+    for malformed in invalid:
+        with pytest.raises(ValueError, match="force authority|integral override"):
+            controller.step_with_authority(
+                zero, desired, zero, zero, dt, malformed, runtime.context
+            )
+        np.testing.assert_array_equal(runtime.numpy(storage.output.command), before)
+        np.testing.assert_array_equal(runtime.numpy(storage.output.status), status_before)
+        for name, value in snapshots.items():
+            np.testing.assert_array_equal(runtime.numpy(getattr(storage.state, name)), value)
+
+    current = initial_error.copy()
+    current[0] += max_value / 1024
+    controller.step_with_authority(
+        zero, runtime.array(current), zero, zero, dt, default, runtime.context
+    )
+    np.testing.assert_array_equal(runtime.numpy(storage.output.status), [status, 0])
+    for name, value in snapshots.items():
+        np.testing.assert_array_equal(runtime.numpy(getattr(storage.state, name))[0], value[0])
+    bad_override = replace(
+        override, integral_override=runtime.array(np.full((2, 6), np.nan, dtype=dtype))
+    )
+    controller.step_with_authority(zero, desired, zero, zero, dt, bad_override, runtime.context)
+    np.testing.assert_array_equal(runtime.numpy(storage.output.status), [status, 0])
+    for name, value in snapshots.items():
+        np.testing.assert_array_equal(runtime.numpy(getattr(storage.state, name))[0], value[0])
+
+
 def test_static_impedance_and_unified_force_admittance_python_surface() -> None:
     joint_output = _output_storage(1, 2)
     joint = StaticJointImpedanceController(
@@ -1239,6 +1665,7 @@ def test_static_impedance_and_unified_force_admittance_python_surface() -> None:
         CartesianUnifiedForceAdmittanceStorage(
             output=output,
             state=UnifiedForceAdmittanceState(force=force_state, admittance=admittance),
+            command_twist=np.zeros((1, 6)),
         ),
     )
     unified.step(np.ones((1, 6)), np.zeros((1, 6)), np.zeros((1, 6)), np.ones(1))
@@ -1250,37 +1677,99 @@ def test_static_impedance_and_unified_force_admittance_python_surface() -> None:
     np.testing.assert_array_equal(force_state.differentiator_previous_error, force_before_failure)
 
 
-def _admittance_with_optional_limits(runtime, dtype, kind, limits):
+def test_unified_force_admittance_equal_wrenches_have_zero_drive() -> None:
+    config = ControllerConfig(
+        device=Device.CPU,
+        dtype=DType.FLOAT64,
+        batch_size=1,
+        cartesian_frame=CartesianFrame.ROBOT_BASE,
+    )
+    output = _output_storage(1, 6)
+    state = AdmittanceState(
+        pose_offset=np.zeros((1, 6)),
+        twist=np.zeros((1, 6)),
+        pose_previous_signal=np.zeros((1, 6)),
+        twist_previous_signal=np.zeros((1, 6)),
+        pose_integrator_initialized=np.zeros(1, dtype=np.bool_),
+        twist_integrator_initialized=np.zeros(1, dtype=np.bool_),
+    )
+    proportional_gain = np.zeros(6)
+    proportional_gain[2] = 2.0
+    controller = CartesianUnifiedForceAdmittanceController(
+        config,
+        CartesianUnifiedForceAdmittanceParameters(
+            stiffness_matrix=shared(np.zeros((6, 6))),
+            damping_matrix=shared(np.zeros((6, 6))),
+            virtual_mass_matrix=shared(np.eye(6)),
+            acceleration_limit=None,
+            twist_limit=None,
+            pose_limit=None,
+            force=ForceErrorPidParameters(
+                proportional_gain=shared(proportional_gain),
+                differentiator_gain=shared(np.zeros(6)),
+                integral_gain=shared(np.zeros(6)),
+                initial_integral=shared(np.zeros(6)),
+                integral_lower_limit=None,
+                integral_upper_limit=None,
+                error_deadzone=shared(np.zeros(6)),
+            ),
+        ),
+        CartesianUnifiedForceAdmittanceStorage(
+            output=output,
+            state=UnifiedForceAdmittanceState(force=_force_state(1), admittance=state),
+            command_twist=np.zeros((1, 6)),
+        ),
+    )
+    controller.reset()
+
+    desired_wrench = np.zeros((1, 6))
+    desired_wrench[0, 2] = -1.0
+    zero = np.zeros((1, 6))
+    controller.step(desired_wrench, desired_wrench.copy(), zero, np.array([0.01]))
+
+    assert int(output.status[0]) == 0
+    for motion in (output.command, controller.twist, controller.pose_offset):
+        np.testing.assert_allclose(motion, zero, rtol=0.0, atol=1.0e-12)
+
+
+def _admittance_with_optional_limits(
+    runtime, dtype, kind, limits, *, batch_size=1, seed=None, stiffness=None
+):
     zeros = lambda shape: runtime.zeros(shape, dtype)
-    flags = lambda: runtime.zeros(1, np.bool_)
+    flags = lambda: runtime.zeros(batch_size, np.bool_)
     parameter = lambda values: shared(runtime.array(np.asarray(values, dtype=dtype)))
     config = ControllerConfig(
         runtime.device,
         DType(np.dtype(dtype).name),
-        1,
+        batch_size,
         cartesian_frame=CartesianFrame.ROBOT_BASE,
     )
     state = AdmittanceState(
-        pose_offset=zeros((1, 6)),
-        twist=zeros((1, 6)),
-        pose_previous_signal=zeros((1, 6)),
-        twist_previous_signal=zeros((1, 6)),
+        pose_offset=zeros((batch_size, 6)),
+        twist=zeros((batch_size, 6)),
+        pose_previous_signal=zeros((batch_size, 6)),
+        twist_previous_signal=zeros((batch_size, 6)),
         pose_integrator_initialized=flags(),
         twist_integrator_initialized=flags(),
     )
+    if seed is not None:
+        state = replace(state, **{name: runtime.array(values) for name, values in seed.items()})
     output = OutputStorage(
-        command=zeros((1, 6)),
-        parameter_status=runtime.zeros(1, np.uint64),
-        status=runtime.zeros(1, np.uint64),
-        safety=SafetyState(zeros((1, 6)), flags(), runtime.zeros(1, np.uint64)),
+        command=zeros((batch_size, 6)),
+        parameter_status=runtime.zeros(batch_size, np.uint64),
+        status=runtime.zeros(batch_size, np.uint64),
+        safety=SafetyState(zeros((batch_size, 6)), flags(), runtime.zeros(batch_size, np.uint64)),
     )
+    motion_limits = {
+        name: limits.get(name) for name in ("acceleration_limit", "twist_limit", "pose_limit")
+    }
     parameters = dict(
-        stiffness_matrix=parameter(np.zeros((6, 6))),
+        stiffness_matrix=parameter(np.zeros((6, 6)) if stiffness is None else stiffness),
         damping_matrix=parameter(np.zeros((6, 6))),
         virtual_mass_matrix=parameter(np.eye(6)),
         **{
             name: None if value is None else parameter(np.full(6, value))
-            for name, value in limits.items()
+            for name, value in motion_limits.items()
         },
     )
     if kind == "normal":
@@ -1289,15 +1778,17 @@ def _admittance_with_optional_limits(runtime, dtype, kind, limits):
             CartesianAdmittanceParameters(
                 **parameters, force_filter_threshold=parameter(np.zeros(6))
             ),
-            CartesianAdmittanceStorage(output=output, state=state),
+            CartesianAdmittanceStorage(
+                output=output, state=state, command_twist=zeros((batch_size, 6))
+            ),
             runtime.context,
         )
     else:
         force_state = ForceControllerState(
-            differentiator_previous_error=zeros((1, 6)),
+            differentiator_previous_error=zeros((batch_size, 6)),
             differentiator_initialized=flags(),
-            integrator_previous_error=zeros((1, 6)),
-            integrated_error=zeros((1, 6)),
+            integrator_previous_error=zeros((batch_size, 6)),
+            integrated_error=zeros((batch_size, 6)),
             integrator_initialized=flags(),
         )
         controller = CartesianUnifiedForceAdmittanceController(
@@ -1315,12 +1806,41 @@ def _admittance_with_optional_limits(runtime, dtype, kind, limits):
                 ),
             ),
             CartesianUnifiedForceAdmittanceStorage(
-                output=output, state=UnifiedForceAdmittanceState(force_state, state)
+                output=output,
+                state=UnifiedForceAdmittanceState(force_state, state),
+                command_twist=zeros((batch_size, 6)),
             ),
             runtime.context,
         )
-    controller.reset(context=runtime.context)
+    if seed is None:
+        controller.reset(context=runtime.context)
     return controller, output
+
+
+@pytest.mark.parametrize("runtime", [Device.CPU], indirect=True)
+def test_plain_admittance_follows_signed_disturbance(runtime: Any) -> None:
+    controller, output = _admittance_with_optional_limits(
+        runtime,
+        np.float64,
+        "normal",
+        dict(acceleration_limit=None, twist_limit=None, pose_limit=None),
+    )
+    external_wrench = np.zeros((1, 6))
+    external_wrench[0, 2] = -0.5
+    feedforward_wrench = np.zeros_like(external_wrench)
+    dt = np.array([0.01])
+
+    # The first step initializes the trapezoidal integrators.
+    for _ in range(2):
+        controller.step(external_wrench, feedforward_wrench, dt, runtime.context)
+        assert int(output.status[0]) == 0
+
+    orthogonal_axes = [0, 1, 3, 4, 5]
+    for motion in (output.command, controller.twist, controller.pose_offset):
+        assert motion[0, 2] < 0.0
+        np.testing.assert_allclose(
+            motion[:, orthogonal_axes], np.zeros((1, 5)), rtol=0.0, atol=1.0e-12
+        )
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -1352,15 +1872,335 @@ def test_admittance_motion_limits_are_independently_optional(
     else:
         controller.step(zero, zero, feedforward, dt, runtime.context)
     runtime.synchronize()
+    state = controller.storage.state
+    endpoint = state.twist if kind == "normal" else state.admittance.twist
     for actual, magnitude in zip(
-        (output.command, controller.twist, controller.pose_offset),
+        (output.command, endpoint, controller.pose_offset),
         expected,
         strict=True,
     ):
         np.testing.assert_allclose(runtime.numpy(actual), signs * magnitude, atol=1.0e-6)
+    np.testing.assert_allclose(
+        runtime.numpy(controller.twist), signs * (expected[2] / 0.1), atol=1.0e-6
+    )
     status = int(runtime.numpy(output.status)[0])
     assert not status & STATUS_SAFE_MODE
     assert bool(status & STATUS_SATURATION) == (limit is not None)
+
+
+def _rotation_exp(phi):
+    x, y, z = phi
+    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]], dtype=np.float64)
+    angle = np.linalg.norm(phi)
+    return (
+        np.eye(3)
+        + np.sinc(angle / np.pi) * skew
+        + 0.5 * np.sinc(angle / (2 * np.pi)) ** 2 * (skew @ skew)
+    )
+
+
+def _rotation_increment(start, end):
+    relative = end @ start.T
+    skew = 0.5 * (relative - relative.T)
+    axis_sin = skew[[2, 0, 1], [1, 2, 0]]
+    sine = np.linalg.norm(axis_sin)
+    cosine = 0.5 * (np.trace(relative) - 1)
+    return axis_sin * (np.arctan2(sine, cosine) / sine) if sine else axis_sin
+
+
+def _sampled_twist(start, end, dt):
+    return np.r_[
+        (end[:3] - start[:3]) / dt,
+        _rotation_increment(_rotation_exp(start[3:]), _rotation_exp(end[3:])) / dt,
+    ]
+
+
+def _check_moving_reference_sample(start, end, command, time, dt, tolerance):
+    initial_reference = _rotation_exp(np.array([0.3, -0.4, 0.65]))
+    reference_rate = np.array([0.2, 0.9, -0.1])
+    reference_velocity = np.array([-0.3, 0.1, 0.42])
+    initial_tcp = np.array([0.5, 0.4, 0.9])
+    ref_start = _rotation_exp(time * reference_rate) @ initial_reference
+    ref_end = _rotation_exp((time + dt) * reference_rate) @ initial_reference
+    p_start = initial_tcp + time * reference_velocity
+    p_end = initial_tcp + (time + dt) * reference_velocity
+    q_start, q_end = _rotation_exp(start[3:]), _rotation_exp(end[3:])
+    relative_step = _rotation_exp(dt * command[3:])
+    relative_translation = dt * command[:3]
+
+    for attached in (False, True):
+        if attached:
+            start_tcp, end_tcp = p_start + ref_start @ start[:3], p_end + ref_end @ end[:3]
+            start_rotation, end_rotation = ref_start @ q_start, ref_end @ q_end
+            expected_delta = (
+                dt * reference_velocity
+                + (ref_end - ref_start) @ start[:3]
+                + ref_end @ relative_translation
+            )
+            expected_step = ref_end @ relative_step @ ref_start.T
+        else:
+            start_tcp, end_tcp = p_start + start[:3], p_end + end[:3]
+            start_rotation, end_rotation = q_start @ ref_start, q_end @ ref_end
+            expected_delta = dt * reference_velocity + relative_translation
+            expected_step = relative_step @ q_start @ ref_end @ ref_start.T @ q_start.T
+        np.testing.assert_allclose((end_tcp - start_tcp) / dt, expected_delta / dt, atol=tolerance)
+        np.testing.assert_allclose(
+            _rotation_increment(start_rotation, end_rotation) / dt,
+            _rotation_increment(np.eye(3), expected_step) / dt,
+            atol=tolerance,
+        )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("kind", ["normal", "force"])
+@pytest.mark.parametrize(
+    "initial_phi,omega",
+    [
+        ((1, 0, 0), (0, 0, 1)),
+        ((0, 0, np.pi - 0.02), (0, 0, 1)),
+        ((1e-7, 0, 0), (0, 1e-6, 0)),
+    ],
+    ids=["noncommuting", "principal-chart-crossing", "small-angle"],
+)
+def test_admittance_integrates_spatial_twist(runtime, dtype, kind, initial_phi, omega):
+    dt = float(dtype(0.1))
+    seed = np.array([[0.4, -0.2, 0.6, *initial_phi]], dtype=dtype)
+    twist = np.array([[0, 0, 0, *omega]], dtype=dtype)
+    controller, _ = _admittance_with_optional_limits(
+        runtime,
+        dtype,
+        kind,
+        {},
+        seed={"pose_offset": seed, "twist": twist},
+    )
+    zeros = runtime.zeros((1, 6), dtype)
+    duration = runtime.array(np.array([dt], dtype=dtype))
+    tick = lambda feedforward: controller.step(
+        *((zeros, zeros) if kind == "force" else (zeros,)),
+        feedforward,
+        duration,
+        runtime.context,
+    )
+    state = controller.storage.state
+    state = state if kind == "normal" else state.admittance
+    assert controller.twist is controller.storage.command_twist
+    np.testing.assert_array_equal(runtime.numpy(controller.twist), 0)
+    if kind == "normal":
+        tick(zeros)
+        np.testing.assert_allclose(runtime.numpy(state.pose_offset), seed)
+        np.testing.assert_array_equal(runtime.numpy(state.twist), twist)
+        np.testing.assert_array_equal(runtime.numpy(state.pose_previous_signal), twist)
+        np.testing.assert_array_equal(runtime.numpy(controller.twist), 0)
+    runtime.captured_step(lambda: tick(zeros))
+    result = runtime.numpy(controller.pose_offset)[0].copy()
+    tolerance = 3e-5 if dtype == np.float32 else 1e-10
+    initial = _rotation_exp(seed[0, 3:])
+    expected = _rotation_exp(dt * twist[0, 3:].astype(np.float64)) @ initial
+    np.testing.assert_allclose(
+        _rotation_increment(expected, _rotation_exp(result[3:])), 0, atol=tolerance
+    )
+    np.testing.assert_array_equal(result[:3], seed[0, :3])
+    np.testing.assert_allclose(runtime.numpy(controller.twist)[0], twist[0], atol=tolerance)
+    np.testing.assert_allclose(
+        runtime.numpy(controller.twist)[0], _sampled_twist(seed[0], result, dt), atol=tolerance
+    )
+    assert np.linalg.norm(result[3:]) <= np.pi + tolerance
+    _check_moving_reference_sample(
+        seed[0], result, runtime.numpy(controller.twist)[0], 0.0, dt, tolerance
+    )
+    if kind == "force":
+        np.testing.assert_array_equal(runtime.numpy(state.pose_previous_signal), seed)
+        np.testing.assert_array_equal(runtime.numpy(state.twist_previous_signal), twist)
+
+    # Introduce an acceleration off the previous rotation axis.
+    drive = np.array([[2, 0, -3, 0.5, -2, 1.5]], dtype=dtype)
+    tick(runtime.array(drive))
+    updated = runtime.numpy(controller.pose_offset)[0].copy()
+    endpoint = twist[0] + (0.5 if kind == "normal" else 1.0) * dt * drive[0]
+    np.testing.assert_allclose(runtime.numpy(state.twist)[0], endpoint, atol=tolerance)
+    mean = (endpoint.astype(np.float64) + twist[0]) * 0.5
+    expected = _rotation_exp(dt * mean[3:]) @ _rotation_exp(result[3:])
+    np.testing.assert_allclose(
+        _rotation_increment(expected, _rotation_exp(updated[3:])), 0, atol=tolerance
+    )
+    np.testing.assert_allclose(updated[:3], result[:3] + dt * mean[:3], atol=tolerance)
+    np.testing.assert_allclose(
+        runtime.numpy(controller.twist)[0], _sampled_twist(result, updated, dt), atol=tolerance
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("kind", ["normal", "force"])
+def test_admittance_projection_reset_and_row_isolation(runtime, dtype, kind):
+    dt = float(dtype(0.1))
+    seed = np.tile(np.array([0.02, 0, 0, 0, 0, 0.02], dtype=dtype), (2, 1))
+    endpoint = np.tile(np.array([1, 0, 0, 0, 0, 1], dtype=dtype), (2, 1))
+    controller, _ = _admittance_with_optional_limits(
+        runtime,
+        dtype,
+        kind,
+        {"pose_limit": 0.05},
+        batch_size=2,
+        seed={
+            "pose_offset": seed,
+            "twist": endpoint,
+            "pose_previous_signal": np.full((2, 6), -42, dtype=dtype),
+            "pose_integrator_initialized": np.ones(2, dtype=np.bool_),
+            "twist_integrator_initialized": np.ones(2, dtype=np.bool_),
+        },
+    )
+    zero = runtime.zeros((2, 6), dtype)
+
+    def tick(periods, feedforward=zero):
+        controller.step(
+            *((zero, zero) if kind == "force" else (zero,)),
+            feedforward,
+            runtime.array(np.array(periods, dtype=dtype)),
+            runtime.context,
+        )
+
+    tick([dt, dt])
+    state = controller.storage.state
+    state = state if kind == "normal" else state.admittance
+    target = runtime.numpy(controller.pose_offset).copy()
+    command = runtime.numpy(controller.twist).copy()
+    np.testing.assert_allclose(target[:, [0, 5]], 0.05)
+    np.testing.assert_allclose(command[:, [0, 5]], 0.3)
+    np.testing.assert_allclose(command[0], _sampled_twist(seed[0], target[0], dt), atol=5e-6)
+    np.testing.assert_array_equal(runtime.numpy(state.twist), endpoint)
+    _check_moving_reference_sample(seed[0], target[0], command[0], 0.0, dt, 5e-6)
+    if kind == "normal":
+        np.testing.assert_array_equal(runtime.numpy(state.pose_previous_signal), endpoint)
+
+    controller.reset(runtime.array(np.array([True, False])), runtime.context)
+    state_after_reset = runtime.numpy(state.pose_offset).copy()
+    np.testing.assert_array_equal(state_after_reset[0], 0)
+    np.testing.assert_array_equal(state_after_reset[1], target[1])
+    np.testing.assert_array_equal(runtime.numpy(controller.twist)[0], 0)
+    np.testing.assert_array_equal(runtime.numpy(controller.twist)[1], command[1])
+    np.testing.assert_array_equal(runtime.numpy(state.twist)[0], 0)
+
+    # The unmasked row retains its virtual endpoint even when held by the projection.
+    tick([dt, dt])
+    np.testing.assert_array_equal(runtime.numpy(controller.twist), 0)
+    np.testing.assert_array_equal(runtime.numpy(state.pose_offset), state_after_reset)
+    np.testing.assert_array_equal(runtime.numpy(state.twist)[1], endpoint[1])
+    _check_moving_reference_sample(
+        state_after_reset[0], state_after_reset[0], np.zeros(6), dt, dt, 5e-6
+    )
+    _check_moving_reference_sample(target[1], target[1], np.zeros(6), dt, dt, 5e-6)
+
+    # A rejected row publishes zero while the next row completes an advancing interval.
+    reverse = np.tile(np.array([-25, 0, 0, 0, 0, -25], dtype=dtype), (2, 1))
+    tick([dt, dt], runtime.array(reverse))
+    before_failure = runtime.numpy(state.pose_offset).copy()
+    history = [runtime.numpy(value).copy() for value in vars(state).values()]
+    if kind == "force":
+        history += [
+            runtime.numpy(value).copy() for value in vars(controller.storage.state.force).values()
+        ]
+    tick([0, dt], runtime.array(reverse))
+    np.testing.assert_array_equal(runtime.numpy(controller.twist)[0], 0)
+    np.testing.assert_array_equal(runtime.numpy(state.pose_offset)[0], before_failure[0])
+    state_values = list(vars(state).values())
+    if kind == "force":
+        state_values += list(vars(controller.storage.state.force).values())
+    for before, value in zip(history, state_values, strict=True):
+        np.testing.assert_array_equal(runtime.numpy(value)[0], before[0])
+    after = runtime.numpy(state.pose_offset)[1]
+    np.testing.assert_allclose(
+        runtime.numpy(controller.twist)[1], _sampled_twist(before_failure[1], after, dt), atol=5e-6
+    )
+    assert np.any(after != before_failure[1])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("kind", ["normal", "force"])
+def test_admittance_canonical_seed_and_overflow_hold(runtime, dtype, kind):
+    pi = np.pi
+    pose = np.array(
+        [
+            [0, 0, 0, 1.0 + 2 * pi, 0, 0],
+            [0, 0, 0, 1.0, 0, 0],
+            [0, 0, 0, -pi, 0, 0],
+        ],
+        dtype=dtype,
+    )
+    seed = {
+        "pose_offset": pose,
+        "pose_integrator_initialized": np.ones(3, dtype=np.bool_),
+        "twist_integrator_initialized": np.ones(3, dtype=np.bool_),
+    }
+    controller, output = _admittance_with_optional_limits(
+        runtime,
+        dtype,
+        kind,
+        {"pose_limit": 2.0, "twist_limit": 4.0},
+        batch_size=3,
+        seed=seed,
+        stiffness=np.eye(6),
+    )
+    zeros = runtime.zeros((3, 6), dtype)
+
+    def tick(dt, drive):
+        controller.step(
+            *((zeros, zeros) if kind == "force" else (zeros,)),
+            drive,
+            runtime.array(np.array(dt, dtype=dtype)),
+            runtime.context,
+        )
+
+    tick([0.1, 0.1, 0.1], zeros)
+    acceleration = runtime.numpy(output.command)
+    np.testing.assert_allclose(acceleration[:2, 3], -1, atol=3e-6)
+    np.testing.assert_allclose(
+        runtime.numpy(controller.pose_offset)[0],
+        runtime.numpy(controller.pose_offset)[1],
+        atol=3e-6,
+    )
+
+    # The negative-axis encoding of a half-turn has positive-x stiffness coordinates.
+    np.testing.assert_allclose(acceleration[2, 3], -pi, atol=3e-6)
+
+    before = runtime.numpy(controller.pose_offset).copy()
+    forcing = np.zeros((3, 6), dtype=dtype)
+    forcing[:, 0] = 3
+    tick([np.finfo(dtype).max, 0.1, 0.1], runtime.array(forcing))
+    assert int(runtime.numpy(output.status)[0]) & STATUS_SAFE_MODE
+    assert not int(runtime.numpy(output.status)[1]) & STATUS_SAFE_MODE
+    np.testing.assert_array_equal(runtime.numpy(controller.twist)[0], 0)
+    np.testing.assert_array_equal(runtime.numpy(controller.pose_offset)[0], before[0])
+    assert runtime.numpy(controller.pose_offset)[1, 0] > before[1, 0]
+
+
+@pytest.mark.parametrize("kind", ["normal", "force"])
+def test_admittance_command_twist_storage(runtime, kind):
+    controller, output = _admittance_with_optional_limits(runtime, np.float64, kind, {})
+    storage = controller.storage
+    descriptors = type(controller).requirements(controller.config).outputs
+    assert descriptors[3].name == "command_twist"
+    assert descriptors[3].shape == (1, 6)
+    np.testing.assert_array_equal(runtime.numpy(storage.command_twist), 0)
+    config, parameters, cls = controller.config, controller.parameters, type(controller)
+    with pytest.raises(TypeError, match="command_twist"):
+        type(storage)(storage.output, storage.state)
+    for bad, reason in (
+        (runtime.zeros((1, 5), np.float64), "shape"),
+        (runtime.zeros((1, 6), np.float32), "dtype"),
+        (output.command, "alias|overlap"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            cls(config, parameters, replace(storage, command_twist=bad), runtime.context)
+    if runtime.device == Device.CPU:
+        backing = np.zeros(7)
+        bad_output = replace(output, command=backing[:6].reshape(1, 6))
+        partial = replace(storage, output=bad_output, command_twist=backing[1:].reshape(1, 6))
+        readonly = np.zeros((1, 6))
+        readonly.flags.writeable = False
+        with pytest.raises(ValueError, match="writable"):
+            cls(config, parameters, replace(storage, command_twist=readonly), runtime.context)
+        with pytest.raises(ValueError, match="alias|overlap"):
+            cls(config, parameters, partial, runtime.context)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

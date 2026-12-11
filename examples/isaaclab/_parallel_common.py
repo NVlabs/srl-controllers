@@ -6,6 +6,7 @@ from __future__ import annotations
 
 # Standard Library
 import importlib
+import math
 import pathlib
 import sys
 from dataclasses import dataclass, fields, is_dataclass
@@ -61,6 +62,28 @@ class MotionMetrics:
     simulation_metadata: dict[str, Any] | None = None
     energy_tank: EnergyTankMetrics | None = None
     cartesian_field: CartesianFieldMetrics | None = None
+
+
+def apply_cartesian_pose_offset(
+    torch: Any, reference_position: Any, reference_quaternion: Any, pose_offset: Any
+) -> tuple[Any, Any]:
+    """Apply base-aligned TCP displacement and a left rotation to a batched wxyz pose."""
+    phi = pose_offset[..., 3:]
+    angle = torch.linalg.vector_norm(phi, dim=-1, keepdim=True)
+    scalar = torch.cos(angle * 0.5)
+    vector = 0.5 * torch.sinc(angle / (2 * math.pi)) * phi
+    ref_scalar = reference_quaternion[..., :1]
+    ref_vector = reference_quaternion[..., 1:]
+    quaternion = torch.cat(
+        (
+            scalar * ref_scalar - (vector * ref_vector).sum(dim=-1, keepdim=True),
+            scalar * ref_vector
+            + ref_scalar * vector
+            + torch.linalg.cross(vector, ref_vector.to(dtype=vector.dtype)),
+        ),
+        dim=-1,
+    )
+    return reference_position + pose_offset[..., :3], quaternion
 
 
 def require_controller_module() -> Any:

@@ -113,6 +113,17 @@ NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline LimitResult<Scalar> clamp_value(
   return result;
 }
 
+namespace force_detail {
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline Scalar integrator_trapezoid_candidate(
+    const Scalar integrated_signal,
+    const Scalar input_signal,
+    const Scalar previous_signal,
+    const Scalar t_delta) noexcept {
+  return integrated_signal + static_cast<Scalar>(0.5) * (input_signal + previous_signal) * t_delta;
+}
+}  // namespace force_detail
+
 template <typename Scalar>
 NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline LimitResult<Scalar> integrator_trapezoid_value(
     const Scalar integrated_signal,
@@ -121,10 +132,10 @@ NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline LimitResult<Scalar> integrator_trapezo
     const Scalar t_delta,
     const Scalar lower_limit,
     const Scalar upper_limit) noexcept {
-  return clamp_value(
-      integrated_signal + static_cast<Scalar>(0.5) * (input_signal + previous_signal) * t_delta,
-      lower_limit,
-      upper_limit);
+  return clamp_value(force_detail::integrator_trapezoid_candidate(
+                         integrated_signal, input_signal, previous_signal, t_delta),
+                     lower_limit,
+                     upper_limit);
 }
 
 template <typename Scalar>
@@ -748,6 +759,185 @@ NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline Scalar admittance_force_balance_value(
     const Scalar damping_wrench) noexcept {
   return external_wrench + feedforward_wrench - stiffness_wrench - damping_wrench;
 }
+
+namespace admittance_detail {
+
+template <typename Scalar>
+constexpr Scalar kEpsilon = std::numeric_limits<Scalar>::epsilon();
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline Scalar sine(const Scalar value) noexcept {
+#ifdef __CUDA_ARCH__
+  return ::sin(value);
+#else
+  using std::sin;
+  return sin(value);
+#endif
+}
+
+template <typename Scalar, std::size_t Size>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline bool all_finite(const Scalar (&values)[Size]) noexcept {
+  for (const Scalar value : values) {
+    if (!finite_value(value)) return false;
+  }
+  return true;
+}
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline Scalar norm3(const Scalar* values) noexcept {
+  Scalar scale{};
+  for (int i = 0; i < 3; ++i) {
+    const Scalar magnitude = absolute_value(values[i]);
+    if (magnitude > scale) scale = magnitude;
+  }
+  if (scale == Scalar{0}) return Scalar{0};
+  Scalar scaled_square{};
+  for (int i = 0; i < 3; ++i) {
+    const Scalar scaled = values[i] / scale;
+    scaled_square += scaled * scaled;
+  }
+  return scale * square_root(scaled_square);
+}
+
+template <typename Scalar>
+struct Quaternion {
+  Scalar w{1}, x{}, y{}, z{};
+
+  NVIDIA_SRL_CONTROLLERS_HOST_DEVICE Quaternion conjugate() const noexcept {
+    return {w, -x, -y, -z};
+  }
+};
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline Quaternion<Scalar> unit_quaternion(Scalar w,
+                                                                             Scalar x,
+                                                                             Scalar y,
+                                                                             Scalar z) noexcept {
+  const Scalar inverse_norm = Scalar{1} / square_root(w * w + x * x + y * y + z * z);
+  return {w * inverse_norm, x * inverse_norm, y * inverse_norm, z * inverse_norm};
+}
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline Quaternion<Scalar> product(
+    Quaternion<Scalar> a, Quaternion<Scalar> b) noexcept {
+  return unit_quaternion(a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+                         a.w * b.x + a.x * b.w + (a.y * b.z - a.z * b.y),
+                         a.w * b.y + a.y * b.w + (a.z * b.x - a.x * b.z),
+                         a.w * b.z + a.z * b.w + (a.x * b.y - a.y * b.x));
+}
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline bool rotation_exp(const Scalar* phi,
+                                                            Quaternion<Scalar>* rotation,
+                                                            Scalar* angle_out = nullptr) noexcept {
+  const Scalar angle = norm3(phi);
+  if (!finite_value(angle)) return false;
+  if (angle_out != nullptr) *angle_out = angle;
+  const Scalar half_angle = Scalar{0.5} * angle;
+  if (angle < static_cast<Scalar>(1e-4)) {
+    const Scalar scale = Scalar{0.5} - half_angle * half_angle / Scalar{12};
+    *rotation = unit_quaternion(cosine(half_angle), phi[0] * scale, phi[1] * scale, phi[2] * scale);
+  } else {
+    const Scalar sin_half = sine(half_angle);
+    const Scalar cos_half = angle == static_cast<Scalar>(kPi) ? Scalar{0} : cosine(half_angle);
+    *rotation = unit_quaternion(cos_half,
+                                (phi[0] / angle) * sin_half,
+                                (phi[1] / angle) * sin_half,
+                                (phi[2] / angle) * sin_half);
+  }
+  return true;
+}
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline void rotation_log(Quaternion<Scalar> rotation,
+                                                            Scalar* phi) noexcept {
+  const Scalar axis[] = {rotation.x, rotation.y, rotation.z};
+  int dominant = 0;
+  for (int i = 1; i < 3; ++i) {
+    if (absolute_value(axis[i]) > absolute_value(axis[dominant])) dominant = i;
+  }
+  const Scalar sign =
+      rotation.w < Scalar{0} || (rotation.w == Scalar{0} && axis[dominant] < Scalar{0}) ? Scalar{-1}
+                                                                                        : Scalar{1};
+  const Scalar magnitude = norm3(axis);
+  const Scalar cos_half = absolute_value(rotation.w);
+  const Scalar scale = magnitude < static_cast<Scalar>(1e-8)
+                           ? Scalar{2}
+                           : Scalar{2} * arc_tangent2(magnitude, cos_half) / magnitude;
+  for (int i = 0; i < 3; ++i) phi[i] = sign * (axis[i] * scale);
+
+  // Keep roundoff near pi from crossing the chart boundary on the next decode.
+  if (cos_half <= Scalar{4} * kEpsilon<Scalar>) {
+    const Scalar pi = static_cast<Scalar>(kPi);
+    const Scalar angle = norm3(phi);
+    if (angle > pi || (angle == pi && phi[dominant] < Scalar{0})) {
+      const Scalar inward_scale = (pi * (Scalar{1} - Scalar{2} * kEpsilon<Scalar>)) / angle;
+      for (int i = 0; i < 3; ++i) phi[i] *= inward_scale;
+    }
+  }
+}
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline bool decode_pose(const Scalar (&seed)[6],
+                                                           Scalar (&canonical)[6],
+                                                           Quaternion<Scalar>* rotation) noexcept {
+  Scalar angle{};
+  if (!all_finite(seed) || !rotation_exp(seed + 3, rotation, &angle)) return false;
+  for (int i = 0; i < 6; ++i) canonical[i] = seed[i];
+  // Keep already-principal samples exact across priming and zero-motion intervals.
+  if (angle >= static_cast<Scalar>(kPi)) rotation_log(*rotation, canonical + 3);
+  return true;
+}
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline Scalar mean(Scalar a, Scalar b) noexcept {
+  return Scalar{0.5} * a + Scalar{0.5} * b;
+}
+
+template <typename Scalar>
+NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline bool advance_pose(const Scalar (&start)[6],
+                                                            const Scalar (&canonical)[6],
+                                                            Quaternion<Scalar> orientation,
+                                                            const Scalar (&start_twist)[6],
+                                                            const Scalar (&end_twist)[6],
+                                                            const Scalar dt,
+                                                            const Scalar (&limits)[6],
+                                                            const bool saturate_at_boundary,
+                                                            Scalar (&pose)[6],
+                                                            Scalar (&command)[6],
+                                                            bool* saturated) noexcept {
+  Scalar angular_step[3]{};
+  for (int i = 0; i < 3; ++i) {
+    pose[i] = start[i] + dt * mean(start_twist[i], end_twist[i]);
+    angular_step[i] = dt * mean(start_twist[i + 3], end_twist[i + 3]);
+  }
+  Quaternion<Scalar> increment;
+  if (!all_finite(angular_step) || !rotation_exp(angular_step, &increment)) return false;
+  if (angular_step[0] == Scalar{0} && angular_step[1] == Scalar{0} &&
+      angular_step[2] == Scalar{0}) {
+    for (int i = 3; i < 6; ++i) pose[i] = canonical[i];
+  } else {
+    rotation_log(product(increment, orientation), pose + 3);
+  }
+  if (!all_finite(pose)) return false;
+  for (int i = 0; i < 6; ++i) {
+    const auto limited = clamp_value(pose[i], -limits[i], limits[i]);
+    pose[i] = limited.value;
+    *saturated |=
+        limited.saturated || (saturate_at_boundary && absolute_value(pose[i]) == limits[i]);
+  }
+
+  for (int i = 0; i < 3; ++i) command[i] = (pose[i] - start[i]) / dt;
+  if (pose[3] != start[3] || pose[4] != start[4] || pose[5] != start[5]) {
+    Quaternion<Scalar> accepted;
+    if (!rotation_exp(pose + 3, &accepted)) return false;
+    rotation_log(product(accepted, orientation.conjugate()), command + 3);
+    for (int i = 3; i < 6; ++i) command[i] /= dt;
+  }
+  return all_finite(command);
+}
+
+}  // namespace admittance_detail
 
 template <typename Scalar>
 NVIDIA_SRL_CONTROLLERS_HOST_DEVICE inline Scalar operational_space_acceleration_value(

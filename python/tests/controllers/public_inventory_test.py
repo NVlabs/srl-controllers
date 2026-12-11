@@ -39,6 +39,9 @@ def test_every_equation_has_an_analytical_case_and_array_adapter():
         name for name in ctl.equations.__all__ if inspect.isfunction(getattr(ctl.equations, name))
     }
     header = (ROOT / "include/nvidia/srl/controllers/equations.hpp").read_text()
+    header = re.sub(
+        r"^namespace (\w+_detail) \{.*?^\}  // namespace \1$", "", header, flags=re.M | re.S
+    )
     raw_names = set(
         re.findall(
             r"NVIDIA_SRL_CONTROLLERS_HOST_DEVICE\s+(?:inline|constexpr)\s+[\w<>]+\s+(\w+)\(", header

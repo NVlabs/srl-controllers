@@ -17,6 +17,7 @@
 #include "nvidia/srl/controllers/detail/component_core.hpp"
 
 #include "tensor/common.hpp"
+#include "tensor/modal_damping.hpp"
 #include "tensor/symmetric_matrix_policy.hpp"
 #ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
 #include "tensor/task_impedance_cuda.hpp"
@@ -505,25 +506,17 @@ bool damping_matrix(Scalar mass[kMaxTaskDim][kMaxTaskDim],
       transformed_stiffness[col][row] = value;
     }
   }
-  Scalar transformed_root[kMaxTaskDim][kMaxTaskDim]{};
-  Scalar unused[kMaxTaskDim][kMaxTaskDim]{};
-  if (!matrix_roots(transformed_stiffness, transformed_root, unused, false, false, dim)) {
+  Scalar eigenvalues[kMaxTaskDim]{};
+  Scalar scale{};
+  if (!symmetric_eigen(transformed_stiffness, temporary, eigenvalues, &scale, dim) ||
+      !internal::valid_modal_spectrum(eigenvalues, dim, false)) {
     return false;
   }
-  Scalar scaled_root[kMaxTaskDim][kMaxTaskDim]{};
+  multiply(mass_root, temporary, mass_inverse_root, dim);
+  internal::assemble_modal_damping<kMaxTaskDim>(
+      mass_inverse_root, eigenvalues, std::sqrt(scale), factors, damping, kMaxTaskDim, dim);
   for (std::size_t row = 0; row < dim; ++row) {
     for (std::size_t col = 0; col < dim; ++col) {
-      scaled_root[row][col] = factors[row] * transformed_root[row][col];
-    }
-  }
-  Scalar left[kMaxTaskDim][kMaxTaskDim]{};
-  Scalar mass_root_transpose[kMaxTaskDim][kMaxTaskDim]{};
-  multiply(mass_root, scaled_root, left, dim);
-  transpose(mass_root, mass_root_transpose, dim);
-  multiply(left, mass_root_transpose, damping, dim);
-  for (std::size_t row = 0; row < dim; ++row) {
-    for (std::size_t col = 0; col < dim; ++col) {
-      damping[row][col] = detail::damping_double_diagonalization_value(damping[row][col]);
       if (!std::isfinite(damping[row][col])) {
         return false;
       }

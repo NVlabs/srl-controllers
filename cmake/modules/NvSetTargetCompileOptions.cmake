@@ -48,9 +48,27 @@ function(nv_set_target_compile_options TARGET_NAME)
   # Set target options only if the top most project
   if(CMAKE_SOURCE_DIR STREQUAL ${PROJECT_NAME}_SOURCE_DIR)
     if(${CMAKE_BUILD_TYPE} STREQUAL "Release" OR ${CMAKE_BUILD_TYPE} STREQUAL "Coverage")
-      target_compile_options(${TARGET_NAME} PRIVATE ${OPT_OPTIONS} ${WARNING_OPTIONS} ${WERROR_OPTION} ${DISABLED_WARNINGS})
+      set(COMPILE_OPTIONS ${OPT_OPTIONS} ${WARNING_OPTIONS} ${WERROR_OPTION} ${DISABLED_WARNINGS})
+      # nvcc uses its own optimization and device warning-error options.
+      target_compile_options(${TARGET_NAME} PRIVATE
+        "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:-O3>"
+      )
+      if(WERROR)
+        target_compile_options(${TARGET_NAME} PRIVATE
+          "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--Werror=all-warnings>"
+        )
+      endif()
     elseif(${CMAKE_BUILD_TYPE} STREQUAL "Debug")
-      target_compile_options(${TARGET_NAME} PRIVATE ${WARNING_OPTIONS} ${DISABLED_WARNINGS})
+      set(COMPILE_OPTIONS ${WARNING_OPTIONS} ${DISABLED_WARNINGS})
+    else()
+      return()
     endif()
+    # Keep native flags for C/C++ and Clang CUDA; nvcc must forward host flags.
+    foreach(COMPILE_OPTION IN LISTS COMPILE_OPTIONS)
+      target_compile_options(${TARGET_NAME} PRIVATE
+        "$<$<NOT:$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>>:${COMPILE_OPTION}>"
+        "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:-Xcompiler=${COMPILE_OPTION}>"
+      )
+    endforeach()
   endif()
 endfunction()

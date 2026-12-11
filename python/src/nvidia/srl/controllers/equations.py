@@ -6,6 +6,7 @@ Numeric arguments use explicit shared/per_batch wrappers. Scalar outputs have sh
 vector outputs have shape [B,N]. Every output and status array is caller-owned. CUDA execution
 is asynchronous: retain all allocations until the supplied stream has completed.
 """
+
 # Standard Library
 from dataclasses import dataclass
 from typing import Any

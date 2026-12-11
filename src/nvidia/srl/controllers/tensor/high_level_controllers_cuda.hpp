@@ -23,6 +23,7 @@ Result apply_unified_force_admittance_parameters_cuda(const ParameterSetView&,
 Result reset_unified_force_admittance_cuda(std::size_t,
                                            StateView&,
                                            const TensorView&,
+                                           const MutableTensorView& command_twist,
                                            MutableStatusView);
 Result step_unified_force_admittance_cuda(const TensorView&,
                                           const TensorView&,
@@ -32,5 +33,6 @@ Result step_unified_force_admittance_cuda(const TensorView&,
                                           StatusView,
                                           StateView&,
                                           const MutableTensorView&,
+                                          const MutableTensorView& command_twist,
                                           MutableStatusView);
 }  // namespace nvidia::srl::controllers::detail::tensor

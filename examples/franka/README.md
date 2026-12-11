@@ -85,6 +85,25 @@ rotation errors are SO(3) logarithms in the selected base or EE axes, in radians
 radians, and torques are Nm. Force examples assume unloaded initial contact with a compliant
 surface and report observed force only; they do not infer task success.
 
+## Force/impedance wrench and Jacobian
+
+The three force/impedance examples support both coincident and displaced stiffness-frame (`K`)
+origins relative to `EE`. libfranka supplies `O_F_ext_hat_K` at the `K` origin in base axes,
+with three force components in N followed by three moment components in N·m. In the SDK's
+column-major pose arrays, `O_T_EE` maps EE coordinates to the base and `EE_T_K` maps stiffness
+coordinates to EE. Its translation gives the vector from EE to K in EE axes, in metres.
+After expressing that vector and the wrench in common axes, the examples add
+`(p_K - p_EE) × force` to the moment to obtain the wrench at EE. The force retains its SDK
+sign, and the rotation part of `EE_T_K` is unused.
+
+The base and energy-tank examples use base axes and `zeroJacobian(kEndEffector)`. The EE
+example rotates both shifted wrench components into EE axes and uses
+`bodyJacobian(kEndEffector)`. Both Jacobians are evaluated at the EE origin. The examples
+reject a non-finite stiffness pose or converted wrench.
+[libfranka 0.15 RobotState](https://frankarobotics.github.io/libfranka/0.15.0/structfranka_1_1RobotState.html)
+
+## Admittance and torque handling
+
 The admittance example leaves acceleration, twist, and pose limits unset. FER returns
 `franka::CartesianPose` commands with libfranka's optional rate limiter disabled; libfranka's
 default command low-pass filter remains active. FR3 returns `franka::Torques` commands, including

@@ -655,8 +655,9 @@ TEST(BimanualImpedanceTest, MatchesTheSingleArmLawForBothSixDimensionalTasks) {
     bimanual_mass.fill(0.0);
     bimanual_jacobian.fill(0.0);
     for (std::size_t row = 0; row < kSingleTaskDim; ++row) {
-      bimanual_damping_factors[row] = absolute_damping_factors[row];
-      bimanual_damping_factors[kSingleTaskDim + row] = relative_damping_factors[row];
+      // For both mass fixtures all relative modes precede the absolute modes.
+      bimanual_damping_factors[row] = relative_damping_factors[row];
+      bimanual_damping_factors[kSingleTaskDim + row] = absolute_damping_factors[row];
       bimanual_pose_error[row] = absolute_pose_error[row];
       bimanual_pose_error[kSingleTaskDim + row] = relative_pose_error[row];
       bimanual_velocity_error[row] = absolute_velocity_error[row];
@@ -1184,7 +1185,9 @@ TEST(BimanualImpedanceTest, MatchesTheFullImpedanceLawOnCuda) {
   for (std::size_t axis = 0; axis < kTaskDim; ++axis) {
     const double stiffness_value = host_stiffness[axis * kTaskDim + axis];
     const double mass_value = host_task_mass[axis * kTaskDim + axis];
-    const double damping_value = 2.0 * host_damping[axis] * std::sqrt(mass_value * stiffness_value);
+    // The fixture frequencies decrease with coordinate index.
+    const double damping_value =
+        2.0 * host_damping[kTaskDim - 1 - axis] * std::sqrt(mass_value * stiffness_value);
     const double expected = stiffness_value * host_pose_error[axis] +
                             damping_value * host_velocity_error[axis] +
                             mass_value * host_desired_acceleration[axis];
@@ -1219,7 +1222,8 @@ TEST(BimanualImpedanceTest, MatchesTheFullImpedanceLawOnCuda) {
     const std::size_t joint = axis < kSpatialDim ? axis : 7 + axis - kSpatialDim;
     const double stiffness_value = host_stiffness[axis * kTaskDim + axis];
     const double mass_value = host_task_mass[axis * kTaskDim + axis];
-    const double damping_value = 2.0 * host_damping[axis] * std::sqrt(mass_value * stiffness_value);
+    const double damping_value =
+        2.0 * host_damping[kTaskDim - 1 - axis] * std::sqrt(mass_value * stiffness_value);
     const double mass_derivative =
         (mass_value - previous_host_mass[axis * kTaskDim + axis]) / host_dt[0];
     const double jacobian_derivative = (host_jacobian[axis * kJointDim + joint] -

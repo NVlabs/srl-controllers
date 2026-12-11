@@ -19,6 +19,8 @@
 #include "nvidia/srl/controllers/detail/component_core.hpp"
 
 #include "tensor/common.hpp"
+#include "tensor/force_authority.hpp"
+#include "tensor/modal_damping.hpp"
 #include "tensor/symmetric_matrix_policy.hpp"
 #include "tensor/task_impedance.hpp"
 #ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
@@ -899,7 +901,7 @@ bool symmetric_eigen_6x6(const Scalar input[6][6],
 
   set_identity_6x6(eigenvectors);
   bool converged = false;
-  for (std::size_t iter = 0; iter < 80; ++iter) {
+  for (std::size_t iter = 0; iter < internal::kCartesianJacobiMaxRotations; ++iter) {
     std::size_t pivot_row = 0;
     std::size_t pivot_col = 1;
     Scalar max_offdiag = std::fabs(matrix[pivot_row][pivot_col]);
@@ -967,6 +969,31 @@ bool symmetric_eigen_6x6(const Scalar input[6][6],
     }
   }
   *matrix_scale = scale;
+  return true;
+}
+
+template <typename Scalar>
+bool symmetric_matrix_is_psd_6x6(const Scalar matrix[6][6]) {
+  Scalar eigenvectors[6][6]{};
+  Scalar eigenvalues[6]{};
+  Scalar scale{};
+  if (!symmetric_eigen_6x6(matrix, eigenvectors, eigenvalues, &scale)) {
+    return false;
+  }
+  Scalar spectral_radius = static_cast<Scalar>(0);
+  for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
+    spectral_radius = std::max(spectral_radius, std::fabs(eigenvalues[dim]));
+  }
+  // The normalized spectrum avoids overflow and gives a purely relative PSD bound.
+  // Accept roundoff-sized negative eigenvalues unchanged, including an all-zero spectrum.
+  const Scalar tolerance =
+      internal::SymmetricMatrixPolicy<Scalar>::spectral_relative_tolerance(kCartesianDim) *
+      spectral_radius;
+  for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
+    if (eigenvalues[dim] < -tolerance) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1142,7 +1169,7 @@ bool compute_damping_design_matrix(const DampingDesignKind kind,
             detail::damping_factorization_value(first[row][col], second[row][col]);
       }
     }
-    return true;
+    return symmetrize_derived_6x6(damping_matrix) && symmetric_matrix_is_psd_6x6(damping_matrix);
   }
 
   Scalar mass_sqrt_inv_transpose[6][6]{};
@@ -1154,26 +1181,20 @@ bool compute_damping_design_matrix(const DampingDesignKind kind,
   if (!symmetrize_derived_6x6(transformed_stiffness)) {
     return false;
   }
-  Scalar transformed_stiffness_sqrt[6][6]{};
-  if (!matrix_roots_6x6(transformed_stiffness,
-                        transformed_stiffness_sqrt,
-                        static_cast<Scalar(*)[6]>(nullptr),
-                        false)) {
+  Scalar eigenvalues[kCartesianDim]{};
+  Scalar scale{};
+  if (!symmetric_eigen_6x6(transformed_stiffness, temp, eigenvalues, &scale) ||
+      !internal::valid_modal_spectrum(eigenvalues, kCartesianDim, false)) {
     return false;
   }
-  Scalar d_stiffness[6][6]{};
-  Scalar left[6][6]{};
-  Scalar mass_sqrt_transpose[6][6]{};
-  scale_rows_6x6(transformed_stiffness_sqrt, damping_factors, d_stiffness);
-  multiply_6x6(mass_sqrt, d_stiffness, left);
-  transpose_6x6(mass_sqrt, mass_sqrt_transpose);
-  multiply_6x6(left, mass_sqrt_transpose, damping_matrix);
-  for (std::size_t row = 0; row < kCartesianDim; ++row) {
-    for (std::size_t col = 0; col < kCartesianDim; ++col) {
-      damping_matrix[row][col] =
-          detail::damping_double_diagonalization_value(damping_matrix[row][col]);
-    }
-  }
+  multiply_6x6(mass_sqrt, temp, mass_sqrt_inv);
+  internal::assemble_modal_damping<kCartesianDim>(mass_sqrt_inv,
+                                                  eigenvalues,
+                                                  std::sqrt(scale),
+                                                  damping_factors,
+                                                  damping_matrix,
+                                                  kCartesianDim,
+                                                  kCartesianDim);
   return true;
 }
 
@@ -5089,7 +5110,6 @@ Result apply_cartesian_admittance_parameters_impl(const ParameterSetView& parame
   if (!result.ok()) {
     return result;
   }
-  internal::clear_status(parameter_status, num_envs);
   result =
       internal::validate_matrix_parameter_metadata(find_parameter(parameters, kStiffnessMatrix),
                                                    "stiffness_matrix parameter is missing",
@@ -5144,6 +5164,7 @@ Result apply_cartesian_admittance_parameters_impl(const ParameterSetView& parame
       return result;
     }
   }
+  internal::clear_status(parameter_status, num_envs);
   for (std::size_t env = 0; env < num_envs; ++env) {
     if (!matrix_parameter_is_valid<Scalar>(
             parameters, kStiffnessMatrix, env, kCartesianDim, kCartesianDim) ||
@@ -5459,12 +5480,12 @@ template <typename Scalar>
 Result reset_cartesian_admittance_impl(const std::size_t num_envs,
                                        StateView& state,
                                        const TensorView& reset_mask,
+                                       const MutableTensorView& command_twist,
                                        MutableStatusView status) {
   Result result = internal::validate_status_view(status, num_envs);
   if (!result.ok()) {
     return result;
   }
-  internal::clear_status(status, num_envs);
   result = internal::validate_reset_mask(reset_mask, num_envs);
   if (!result.ok()) {
     return result;
@@ -5473,6 +5494,7 @@ Result reset_cartesian_admittance_impl(const std::size_t num_envs,
   if (!result.ok()) {
     return result;
   }
+  internal::clear_status(status, num_envs);
   StateEntryView* pose = find_state(state, kAdmittancePose);
   StateEntryView* twist = find_state(state, kAdmittanceTwist);
   StateEntryView* pose_previous = find_state(state, kPosePreviousSignal);
@@ -5489,6 +5511,7 @@ Result reset_cartesian_admittance_impl(const std::size_t num_envs,
       internal::write_matrix_value(pose->values, env, dim, static_cast<Scalar>(0));
       internal::write_matrix_value(twist->values, env, dim, static_cast<Scalar>(0));
       internal::write_matrix_value(pose_previous->values, env, dim, static_cast<Scalar>(0));
+      internal::write_matrix_value(command_twist, env, dim, Scalar{0});
       internal::write_matrix_value(twist_previous->values, env, dim, static_cast<Scalar>(0));
     }
     pose_init[env * static_cast<std::size_t>(pose_initialized->values.strides[0])] = 0U;
@@ -5501,10 +5524,12 @@ Result reset_cartesian_admittance_impl(const std::size_t num_envs,
 Result reset_cartesian_admittance_controller(const std::size_t num_envs,
                                              StateView& state,
                                              const TensorView& reset_mask,
+                                             const MutableTensorView& command_twist,
                                              MutableStatusView status) {
   if (reset_mask.device == Device::kCuda || status.device == Device::kCuda) {
 #ifdef NVIDIASRLCONTROLLERS_ENABLE_CUDA
-    return reset_cartesian_admittance_controller_cuda(num_envs, state, reset_mask, status);
+    return reset_cartesian_admittance_controller_cuda(
+        num_envs, state, reset_mask, command_twist, status);
 #else
     return internal::unsupported("CUDA tensor execution requires ENABLE_CUDA=ON");
 #endif
@@ -5514,10 +5539,12 @@ Result reset_cartesian_admittance_controller(const std::size_t num_envs,
     return internal::invalid_view("admittance_pose state is missing");
   }
   if (pose->values.dtype == DType::kFloat32) {
-    return reset_cartesian_admittance_impl<float>(num_envs, state, reset_mask, status);
+    return reset_cartesian_admittance_impl<float>(
+        num_envs, state, reset_mask, command_twist, status);
   }
   if (pose->values.dtype == DType::kFloat64) {
-    return reset_cartesian_admittance_impl<double>(num_envs, state, reset_mask, status);
+    return reset_cartesian_admittance_impl<double>(
+        num_envs, state, reset_mask, command_twist, status);
   }
   return internal::invalid_view("admittance state dtype must be float32 or float64");
 }
@@ -5530,6 +5557,7 @@ Result step_cartesian_admittance_impl(const TensorView& external_wrench,
                                       StatusView parameter_status,
                                       StateView& state,
                                       const MutableTensorView& commanded_acceleration,
+                                      const MutableTensorView& command_twist,
                                       MutableStatusView status) {
   std::size_t num_envs = 0;
   Result result =
@@ -5560,7 +5588,6 @@ Result step_cartesian_admittance_impl(const TensorView& external_wrench,
   if (!result.ok()) {
     return result;
   }
-  internal::clear_status(status, num_envs);
   result = internal::validate_status_view(parameter_status, num_envs, true);
   if (!result.ok()) {
     return result;
@@ -5601,17 +5628,32 @@ Result step_cartesian_admittance_impl(const TensorView& external_wrench,
         !internal::matrix_env_is_finite<Scalar>(feedforward_wrench, env, kCartesianDim)) {
       status.flags[env] |= status_bit(StatusFlag::kNonFiniteInput);
     }
+    const auto reject = [&](std::uint64_t reason) {
+      zero_cartesian_output<Scalar>(commanded_acceleration, env);
+      zero_cartesian_output<Scalar>(command_twist, env);
+      status.flags[env] |= reason | status_bit(StatusFlag::kSafeMode);
+    };
     if ((status.flags[env] &
          (status_bit(StatusFlag::kInvalidParameter) | status_bit(StatusFlag::kInvalidInput) |
           status_bit(StatusFlag::kNonFiniteInput) | status_bit(StatusFlag::kInvalidDt))) != 0U) {
-      status.flags[env] |= status_bit(StatusFlag::kSafeMode);
-      zero_cartesian_output<Scalar>(commanded_acceleration, env);
+      reject(0U);
       continue;
     }
 
     const auto stiffness_view = core_matrix_parameter<Scalar>(stiffness_parameter, env);
     const auto damping_view = core_matrix_parameter<Scalar>(damping_parameter, env);
-    const auto pose_view = core_vector_env<Scalar>(pose->values, env);
+    namespace geometry = equations::admittance_detail;
+    Scalar start[6]{}, canonical[6]{}, endpoint[6]{};
+    geometry::Quaternion<Scalar> orientation;
+    for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
+      start[dim] = internal::read_matrix_value<Scalar>(pose->values, env, dim);
+      endpoint[dim] = internal::read_matrix_value<Scalar>(twist->values, env, dim);
+    }
+    if (!geometry::decode_pose(start, canonical, &orientation) || !geometry::all_finite(endpoint)) {
+      reject(status_bit(StatusFlag::kNonFiniteInput));
+      continue;
+    }
+    const detail::ConstVectorView<Scalar> pose_view{canonical, kCartesianDim, 1};
     const auto twist_view = core_vector_env<Scalar>(twist->values, env);
     Scalar generalized_force[6]{};
     for (std::size_t row = 0; row < kCartesianDim; ++row) {
@@ -5634,71 +5676,72 @@ Result step_cartesian_admittance_impl(const TensorView& external_wrench,
       }
     }
     Scalar acceleration[6]{};
-    if (!solve_matrix6_vector(mass, generalized_force, acceleration)) {
-      status.flags[env] |=
-          status_bit(StatusFlag::kInvalidParameter) | status_bit(StatusFlag::kSafeMode);
-      zero_cartesian_output<Scalar>(commanded_acceleration, env);
+    if (!geometry::all_finite(generalized_force)) {
+      reject(status_bit(StatusFlag::kNonFiniteInput));
       continue;
     }
-    for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
-      const Scalar limit = read_limit_parameter<Scalar>(parameters, kAccelerationLimit, env, dim);
-      const auto limited = detail::clamp_value(acceleration[dim], -limit, limit);
-      acceleration[dim] = limited.value;
-      if (limited.saturated) {
-        status.flags[env] |= status_bit(StatusFlag::kSaturation);
-      }
-      internal::write_matrix_value(commanded_acceleration, env, dim, acceleration[dim]);
+    if (!solve_matrix6_vector(mass, generalized_force, acceleration)) {
+      reject(status_bit(StatusFlag::kInvalidParameter));
+      continue;
     }
-
+    if (!geometry::all_finite(acceleration)) {
+      reject(status_bit(StatusFlag::kNonFiniteInput));
+      continue;
+    }
     const std::size_t twist_init_offset =
         env * static_cast<std::size_t>(twist_initialized->values.strides[0]);
-    Scalar new_twist[6]{};
-    if (twist_init[twist_init_offset] == 0U) {
-      for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
-        internal::write_matrix_value(twist_previous->values, env, dim, acceleration[dim]);
-        internal::write_matrix_value(twist->values, env, dim, static_cast<Scalar>(0));
-      }
-      twist_init[twist_init_offset] = 1U;
-    } else {
-      for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
-        const Scalar old_value = internal::read_matrix_value<Scalar>(twist->values, env, dim);
-        const Scalar previous_input =
-            internal::read_matrix_value<Scalar>(twist_previous->values, env, dim);
-        const Scalar limit = read_limit_parameter<Scalar>(parameters, kTwistLimit, env, dim);
-        const auto update = detail::integrator_trapezoid_value(
-            old_value, acceleration[dim], previous_input, dt_value, -limit, limit);
-        if (update.saturated) {
-          status.flags[env] |= status_bit(StatusFlag::kSaturation);
-        }
-        new_twist[dim] = update.value;
-        internal::write_matrix_value(twist->values, env, dim, update.value);
-        internal::write_matrix_value(twist_previous->values, env, dim, acceleration[dim]);
-      }
-    }
-
     const std::size_t pose_init_offset =
         env * static_cast<std::size_t>(pose_initialized->values.strides[0]);
-    if (pose_init[pose_init_offset] == 0U) {
-      for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
-        internal::write_matrix_value(pose_previous->values, env, dim, new_twist[dim]);
-        internal::write_matrix_value(pose->values, env, dim, static_cast<Scalar>(0));
-      }
-      pose_init[pose_init_offset] = 1U;
-    } else {
-      for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
-        const Scalar old_value = internal::read_matrix_value<Scalar>(pose->values, env, dim);
-        const Scalar previous_input =
-            internal::read_matrix_value<Scalar>(pose_previous->values, env, dim);
-        const Scalar limit = read_limit_parameter<Scalar>(parameters, kPoseLimit, env, dim);
-        const auto update = detail::integrator_trapezoid_value(
-            old_value, new_twist[dim], previous_input, dt_value, -limit, limit);
-        if (update.saturated) {
-          status.flags[env] |= status_bit(StatusFlag::kSaturation);
+    const bool priming = pose_init[pose_init_offset] == 0U || twist_init[twist_init_offset] == 0U;
+    Scalar end_twist[6]{}, accepted[6]{}, command[6]{}, limits[6]{};
+    bool saturated = false;
+    for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
+      const Scalar a_limit = read_limit_parameter<Scalar>(parameters, kAccelerationLimit, env, dim);
+      const auto bounded_acceleration = detail::clamp_value(acceleration[dim], -a_limit, a_limit);
+      acceleration[dim] = bounded_acceleration.value;
+      saturated |= bounded_acceleration.saturated;
+      end_twist[dim] = endpoint[dim];
+      accepted[dim] = canonical[dim];
+      if (!priming) {
+        const Scalar previous =
+            internal::read_matrix_value<Scalar>(twist_previous->values, env, dim);
+        const Scalar next = endpoint[dim] + dt_value * geometry::mean(previous, acceleration[dim]);
+        if (!equations::finite_value(next)) {
+          end_twist[dim] = next;
+          continue;
         }
-        internal::write_matrix_value(pose->values, env, dim, update.value);
-        internal::write_matrix_value(pose_previous->values, env, dim, new_twist[dim]);
+        const Scalar v_limit = read_limit_parameter<Scalar>(parameters, kTwistLimit, env, dim);
+        const auto bounded_twist = detail::clamp_value(next, -v_limit, v_limit);
+        end_twist[dim] = bounded_twist.value;
+        saturated |= bounded_twist.saturated;
+        limits[dim] = read_limit_parameter<Scalar>(parameters, kPoseLimit, env, dim);
       }
     }
+    if (!priming && (!geometry::all_finite(end_twist) || !geometry::advance_pose(start,
+                                                                                 canonical,
+                                                                                 orientation,
+                                                                                 endpoint,
+                                                                                 end_twist,
+                                                                                 dt_value,
+                                                                                 limits,
+                                                                                 false,
+                                                                                 accepted,
+                                                                                 command,
+                                                                                 &saturated))) {
+      reject(status_bit(StatusFlag::kNonFiniteInput));
+      continue;
+    }
+    if (saturated) status.flags[env] |= status_bit(StatusFlag::kSaturation);
+    for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
+      internal::write_matrix_value(commanded_acceleration, env, dim, acceleration[dim]);
+      internal::write_matrix_value(command_twist, env, dim, command[dim]);
+      internal::write_matrix_value(pose->values, env, dim, accepted[dim]);
+      internal::write_matrix_value(twist->values, env, dim, end_twist[dim]);
+      internal::write_matrix_value(pose_previous->values, env, dim, end_twist[dim]);
+      internal::write_matrix_value(twist_previous->values, env, dim, acceleration[dim]);
+    }
+    pose_init[pose_init_offset] = 1U;
+    twist_init[twist_init_offset] = 1U;
   }
   return internal::ok();
 }
@@ -5710,6 +5753,7 @@ Result step_cartesian_admittance_controller(const TensorView& external_wrench,
                                             StatusView parameter_status,
                                             StateView& state,
                                             const MutableTensorView& commanded_acceleration,
+                                            const MutableTensorView& command_twist,
                                             MutableStatusView status) {
   if (external_wrench.device == Device::kCuda || feedforward_wrench.device == Device::kCuda ||
       dt.device == Device::kCuda || commanded_acceleration.device == Device::kCuda ||
@@ -5724,6 +5768,7 @@ Result step_cartesian_admittance_controller(const TensorView& external_wrench,
                                                      parameter_status,
                                                      state,
                                                      commanded_acceleration,
+                                                     command_twist,
                                                      status);
 #else
     return internal::unsupported("CUDA tensor execution requires ENABLE_CUDA=ON");
@@ -5737,6 +5782,7 @@ Result step_cartesian_admittance_controller(const TensorView& external_wrench,
                                                  parameter_status,
                                                  state,
                                                  commanded_acceleration,
+                                                 command_twist,
                                                  status);
   }
   if (external_wrench.dtype == DType::kFloat64) {
@@ -5747,6 +5793,7 @@ Result step_cartesian_admittance_controller(const TensorView& external_wrench,
                                                   parameter_status,
                                                   state,
                                                   commanded_acceleration,
+                                                  command_twist,
                                                   status);
   }
   return internal::invalid_view("external_wrench dtype must be float32 or float64");
@@ -6299,7 +6346,8 @@ Result apply_force_parameters(const ParameterSetView& parameters,
                               std::size_t num_envs,
                               bool use_shaping_function,
                               MutableStatusView parameter_status,
-                              bool clear_status = true);
+                              bool clear_status = true,
+                              bool allow_dense = false);
 
 Result validate_status_scratch(const MutableTensorView& view, const std::size_t num_envs) {
   if (view.data == nullptr) {
@@ -7871,12 +7919,7 @@ bool force_parameters_are_valid(const ParameterSetView& parameters,
   const char* gain_names[] = {kProportionalGain, kDifferentiatorGain, kIntegralGain};
   for (const char* name : gain_names) {
     const ParameterView* gain = find_parameter(parameters, name);
-    for (std::size_t dim = 0; dim < kCartesianDim; ++dim) {
-      if (!std::isfinite(
-              internal::read_vector_parameter<Scalar>(gain, env, dim, static_cast<Scalar>(0)))) {
-        return false;
-      }
-    }
+    if (!force_gain_view<Scalar>(gain).finite(env)) return false;
   }
   const ParameterView* u0 = find_parameter(parameters, kU0);
   const ParameterView* upper = find_parameter(parameters, kUpperLimit);
@@ -7902,22 +7945,26 @@ Result apply_force_parameters(const ParameterSetView& parameters,
                               const std::size_t num_envs,
                               const bool use_shaping_function,
                               MutableStatusView parameter_status,
-                              const bool clear_status) {
+                              const bool clear_status,
+                              const bool allow_dense) {
   Result result = internal::validate_status_view(parameter_status, num_envs);
   if (!result.ok()) {
     return result;
   }
-  if (clear_status) {
-    internal::clear_status(parameter_status, num_envs);
-  }
   const char* gain_names[] = {kProportionalGain, kDifferentiatorGain, kIntegralGain};
   for (const char* name : gain_names) {
-    result = internal::validate_vector_parameter_metadata(find_parameter(parameters, name),
-                                                          "force controller gain is missing",
-                                                          dtype_for<Scalar>(),
-                                                          num_envs,
-                                                          kCartesianDim,
-                                                          true);
+    const ParameterView* gain = find_parameter(parameters, name);
+    constexpr const char* missing_gain = "force controller gain is missing";
+    result = allow_dense && force_gain_is_dense(gain)
+                 ? internal::validate_matrix_parameter_metadata(gain,
+                                                                missing_gain,
+                                                                dtype_for<Scalar>(),
+                                                                num_envs,
+                                                                kCartesianDim,
+                                                                kCartesianDim,
+                                                                true)
+                 : internal::validate_vector_parameter_metadata(
+                       gain, missing_gain, dtype_for<Scalar>(), num_envs, kCartesianDim, true);
     if (!result.ok()) {
       return result;
     }
@@ -7970,6 +8017,9 @@ Result apply_force_parameters(const ParameterSetView& parameters,
     if (!result.ok()) {
       return result;
     }
+  }
+  if (clear_status) {
+    internal::clear_status(parameter_status, num_envs);
   }
   for (std::size_t env = 0; env < num_envs; ++env) {
     if (!force_parameters_are_valid<Scalar>(parameters, env, use_shaping_function)) {
@@ -8250,9 +8300,9 @@ Result apply_cartesian_force_controller_parameters(const ParameterSetView& param
   const DType dtype = first_parameter_dtype(parameters);
   return dtype == DType::kFloat32
              ? apply_force_parameters<float>(
-                   parameters, num_envs, use_shaping_function, parameter_status)
+                   parameters, num_envs, use_shaping_function, parameter_status, true, true)
              : apply_force_parameters<double>(
-                   parameters, num_envs, use_shaping_function, parameter_status);
+                   parameters, num_envs, use_shaping_function, parameter_status, true, true);
 }
 
 template <typename Scalar>
@@ -8330,7 +8380,8 @@ Result step_force_controller_impl(const TensorView& external_wrench,
                                   StatusView parameter_status,
                                   StateView& state,
                                   const MutableTensorView& commanded_wrench,
-                                  MutableStatusView status) {
+                                  MutableStatusView status,
+                                  const ForceAuthorityStep* authority) {
   std::size_t num_envs = 0;
   Result result =
       validate_cartesian_signal(external_wrench, "external_wrench data is null", &num_envs);
@@ -8361,7 +8412,7 @@ Result step_force_controller_impl(const TensorView& external_wrench,
   if (!result.ok()) {
     return result;
   }
-  internal::clear_status(status, num_envs);
+  if (authority == nullptr) internal::clear_status(status, num_envs);
   result = internal::validate_status_view(parameter_status, num_envs, true);
   if (!result.ok()) {
     return result;
@@ -8370,7 +8421,8 @@ Result step_force_controller_impl(const TensorView& external_wrench,
   if (!result.ok()) {
     return result;
   }
-  result = apply_force_parameters<Scalar>(parameters, num_envs, use_shaping_function, status);
+  result = apply_force_parameters<Scalar>(
+      parameters, num_envs, use_shaping_function, status, true, true);
   if (!result.ok()) {
     return result;
   }
@@ -8387,15 +8439,19 @@ Result step_force_controller_impl(const TensorView& external_wrench,
   StateEntryView* integrator_initialized = find_state(state, kIntegratorInitialized);
   auto* diff_initialized = static_cast<std::uint8_t*>(differentiator_initialized->values.data);
   auto* int_initialized = static_cast<std::uint8_t*>(integrator_initialized->values.data);
-  const ParameterView* proportional_gain = find_parameter(parameters, kProportionalGain);
-  const ParameterView* differentiator_gain = find_parameter(parameters, kDifferentiatorGain);
-  const ParameterView* integral_gain = find_parameter(parameters, kIntegralGain);
+  const auto proportional_gain =
+      force_gain_view<Scalar>(find_parameter(parameters, kProportionalGain));
+  const auto differentiator_gain =
+      force_gain_view<Scalar>(find_parameter(parameters, kDifferentiatorGain));
+  const auto integral_gain = force_gain_view<Scalar>(find_parameter(parameters, kIntegralGain));
   const ParameterView* u0 = find_parameter(parameters, kU0);
   const ParameterView* upper = find_parameter(parameters, kUpperLimit);
   const ParameterView* lower = find_parameter(parameters, kLowerLimit);
   const ParameterView* maximum = find_parameter(parameters, kMaximumDistance);
   const ParameterView* shaping = find_parameter(parameters, kShapingDistance);
 
+  const auto authority_buffers = authority == nullptr ? ForceAuthorityBuffers<Scalar>{}
+                                                      : force_authority_buffers<Scalar>(*authority);
   for (std::size_t env = 0; env < num_envs; ++env) {
     const Scalar dt_value = internal::read_scalar_value<Scalar>(dt, env);
     if (!std::isfinite(dt_value) || dt_value <= static_cast<Scalar>(0)) {
@@ -8406,6 +8462,42 @@ Result step_force_controller_impl(const TensorView& external_wrench,
         !internal::matrix_env_is_finite<Scalar>(feedforward_wrench, env, kCartesianDim) ||
         !internal::matrix_env_is_finite<Scalar>(pose_error, env, kCartesianDim)) {
       status.flags[env] |= status_bit(StatusFlag::kNonFiniteInput);
+    }
+    if (authority != nullptr) {
+      ForceAuthorityRowInputs<Scalar> row{};
+      for (std::size_t axis = 0; axis < kCartesianDim; ++axis) {
+        row.desired[axis] = internal::read_matrix_value<Scalar>(desired_wrench, env, axis);
+        row.feedforward[axis] = internal::read_matrix_value<Scalar>(feedforward_wrench, env, axis);
+        row.error[axis] = detail::force_error_value(
+            row.desired[axis], internal::read_matrix_value<Scalar>(external_wrench, env, axis));
+        row.seed[axis] = internal::read_vector_parameter<Scalar>(u0, env, axis, Scalar{0});
+        row.scale[axis] =
+            use_shaping_function
+                ? force_authority_scale(
+                      internal::read_matrix_value<Scalar>(pose_error, env, axis),
+                      internal::read_vector_parameter<Scalar>(maximum, env, axis, Scalar{0}),
+                      internal::read_vector_parameter<Scalar>(shaping, env, axis, Scalar{0}),
+                      row.shaping_valid)
+                : Scalar{1};
+      }
+      const std::size_t offset = env * kCartesianDim;
+      const ForceAuthorityStateRow<Scalar> row_state{
+          static_cast<Scalar*>(differentiator_previous->values.data) + offset,
+          diff_initialized[env],
+          static_cast<Scalar*>(integrator_previous->values.data) + offset,
+          static_cast<Scalar*>(integrated_error->values.data) + offset,
+          int_initialized[env],
+          static_cast<Scalar*>(commanded_wrench.data) + offset};
+      status.flags[env] = step_force_authority_row(env,
+                                                   dt_value,
+                                                   row,
+                                                   proportional_gain,
+                                                   differentiator_gain,
+                                                   integral_gain,
+                                                   authority_buffers,
+                                                   row_state,
+                                                   status.flags[env]);
+      continue;
     }
     if ((status.flags[env] &
          (status_bit(StatusFlag::kInvalidParameter) | status_bit(StatusFlag::kInvalidInput) |
@@ -8473,15 +8565,9 @@ Result step_force_controller_impl(const TensorView& external_wrench,
                                          shaping_value);
       }
       const Scalar command = detail::cartesian_force_command_value(
-          detail::proportional_value(internal::read_vector_parameter<Scalar>(
-                                         proportional_gain, env, dim, static_cast<Scalar>(0)),
-                                     error[dim]),
-          detail::proportional_value(internal::read_vector_parameter<Scalar>(
-                                         differentiator_gain, env, dim, static_cast<Scalar>(0)),
-                                     derivative[dim]),
-          detail::proportional_value(internal::read_vector_parameter<Scalar>(
-                                         integral_gain, env, dim, static_cast<Scalar>(0)),
-                                     integral_output[dim]),
+          proportional_gain.product(env, dim, error),
+          differentiator_gain.product(env, dim, derivative),
+          integral_gain.product(env, dim, integral_output),
           internal::read_matrix_value<Scalar>(desired_wrench, env, dim),
           internal::read_matrix_value<Scalar>(feedforward_wrench, env, dim),
           scale);
@@ -8503,7 +8589,8 @@ Result step_cartesian_force_controller(const TensorView& external_wrench,
                                        StatusView parameter_status,
                                        StateView& state,
                                        const MutableTensorView& commanded_wrench,
-                                       MutableStatusView status) {
+                                       MutableStatusView status,
+                                       const ForceAuthorityStep* authority) {
   if (external_wrench.device == Device::kCuda || desired_wrench.device == Device::kCuda ||
       feedforward_wrench.device == Device::kCuda || pose_error.device == Device::kCuda ||
       dt.device == Device::kCuda || commanded_wrench.device == Device::kCuda ||
@@ -8521,7 +8608,8 @@ Result step_cartesian_force_controller(const TensorView& external_wrench,
                                                 parameter_status,
                                                 state,
                                                 commanded_wrench,
-                                                status);
+                                                status,
+                                                authority);
 #else
     return internal::unsupported("CUDA tensor execution requires ENABLE_CUDA=ON");
 #endif
@@ -8537,7 +8625,8 @@ Result step_cartesian_force_controller(const TensorView& external_wrench,
                                              parameter_status,
                                              state,
                                              commanded_wrench,
-                                             status);
+                                             status,
+                                             authority);
   }
   if (external_wrench.dtype == DType::kFloat64) {
     return step_force_controller_impl<double>(external_wrench,
@@ -8550,7 +8639,8 @@ Result step_cartesian_force_controller(const TensorView& external_wrench,
                                               parameter_status,
                                               state,
                                               commanded_wrench,
-                                              status);
+                                              status,
+                                              authority);
   }
   return internal::invalid_view("external_wrench dtype must be float32 or float64");
 }

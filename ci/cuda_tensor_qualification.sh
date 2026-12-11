@@ -150,8 +150,10 @@ PY
     "$project_dir/python/tests/controllers/controller_api_test.py" \
     "$project_dir/python/tests/controllers/public_blocks_test.py" \
     "$project_dir/python/tests/controllers/equations_test.py" \
-    "$project_dir/python/tests/controllers/composition_test.py"
-  python3 "$project_dir/tools/verify_cuda_python_tests.py" "$artifact_dir/python-cuda-tests.xml"
+    "$project_dir/python/tests/controllers/composition_test.py" \
+    "$project_dir/python/tests/controllers/modal_damping_test.py"
+  python3 "$project_dir/tools/verify_modal_damping_tests.py" --modal-backends cpu,cuda \
+    "$artifact_dir/python-cuda-tests.xml"
 }
 
 if [ "$mode" = "compile" ] || [ "$mode" = "correctness" ]; then

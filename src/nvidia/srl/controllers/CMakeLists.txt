@@ -23,7 +23,10 @@ set(SRC_FILES
 set(CPU_SRC_FILES ${SRC_FILES})
 
 if(ENABLE_CUDA)
-  set_source_files_properties(tensor/high_level_controllers_cuda.cu PROPERTIES
+  set_source_files_properties(
+    tensor/high_level_controllers_cuda.cu
+    tensor/energy_tank_cuda.cu
+    PROPERTIES
     COMPILE_OPTIONS "--expt-relaxed-constexpr"
   )
   list(APPEND SRC_FILES

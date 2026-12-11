@@ -90,6 +90,51 @@ must be on the chosen device. Its output may alias only the first input exactly.
 partial or exact overlaps are rejected. Python exposes the equivalent `merge_status(*inputs,
 output=..., context=...)` operation.
 
+## Factorization damping admission
+
+`CartesianDampingFactorizationDesign` uses the coordinate-factor heuristic
+`D = sqrt(M) Z sqrt(K) + sqrt(K) Z sqrt(M)`, where `Z = diag(damping_factors)`.
+Its finite nonnegative coordinate factors are **not general modal damping ratios**.
+Even positive-definite inertia and stiffness with positive factors can produce indefinite
+`D`; symmetry alone does not establish dissipativity. Noncommuting inputs are accepted
+when the resulting matrix passes the following numerical PSD check.
+
+After finite symmetrization, both CPU and CUDA compute a scaled symmetric spectrum using
+Jacobi iteration, with the same maximum of 360 rotations and early convergence exit.
+For the selected scalar dtype's machine epsilon `epsilon`, define
+`gamma_6 = 6 epsilon / (1 - 6 epsilon)` and `eta = 9 gamma_6`.
+The result is accepted exactly when the computed normalized eigenvalues satisfy
+`min(lambda) >= -eta max(abs(lambda))`. The relative tolerance is about `6.44e-6` for
+float32 and `1.20e-14` for float64. Scaling uses the maximum absolute matrix entry;
+there is no absolute tolerance floor. An all-zero spectrum is accepted. Small negative
+values within tolerance remain unchanged: this is numerical PSD acceptance, not exact
+PSD or eigenvalue clipping. A nonfinite result or failed eigensolver convergence also
+rejects the row. No other damping algorithm is substituted.
+
+**Compatibility change:** previously accepted indefinite factorization results now enter
+the existing numerical failure path. Rejection sets `InvalidInput | SafeMode`, preserves
+successful history, and applies the configured policy independently to each batch row:
+
+| History and policy | Effective wrench and additional status |
+|---|---|
+| No successful history, either policy | Zero; `NoValidOutput` |
+| Successful history, zero policy | Zero |
+| Hold-last-valid with budget remaining | Previous successful wrench; `OutputHeld` |
+| Hold-last-valid with exhausted budget | Zero; `HoldExpired` |
+| Subsequent accepted input | New wrench; fault flags cleared and hold count reset |
+
+A numerical rejection still returns an OK C++ `Result`; Python `step()` returns `None`.
+Callers must inspect the per-row status array. Structural errors still return failed
+Results or raise Python exceptions. Negative/nonfinite factor validation is unchanged.
+
+The public output is `wrench = D * velocity_error`, in the configured Cartesian frame
+and the block catalog's units. For a stationary reference use `velocity_error = -velocity`,
+so damping power is `velocity.T * wrench = -velocity.T * D * velocity`. For an accepted
+matrix this is nonpositive up to the numerical PSD tolerance (bounded by
+`eta * spectral_radius(D) * squared_norm(velocity)` and numerical evaluation error).
+A historical wrench held at a new velocity has no such guarantee. This admission test
+establishes neither closed-loop stability nor physical safety.
+
 ## Canonical equations and checked arrays
 
 Raw C++ equations are templates in `nvidia::srl::controllers::equations`. They are usable inside
@@ -203,6 +248,34 @@ Every entry supports shared/per-batch parameters, CPU/CUDA execution and float32
 | `EnergyTank` | signal_dim = 1 |
 | `VariableCartesianUnifiedForceImpedanceController` | documented ControllerConfig bounds |
 
+### Modal damping ratios
+
+Double-diagonalization damping and impedance controllers interpret `damping_factors`
+as dimensionless modal damping ratios. For a mass matrix `M = L Lᵀ`, the solver
+diagonalizes `L⁻¹ K L⁻ᵀ = U diag(ωᵢ²) Uᵀ` and constructs
+`D = 2 (L U) diag(ζᵢ ωᵢ) (L U)ᵀ`. The `ωᵢ` are angular frequencies in radians per second.
+
+Provide ratios in ascending mass-normalized frequency. Each batch row is ordered
+at each step using the current mass and stiffness. Bimanual impedance orders the
+complete 12-dimensional task spectrum together. The solver orders eigenvalues
+before clamping any negative roundoff and uses eigensolver column order for exact
+ties. Unequal ratios within an exactly repeated eigenspace depend on the chosen
+basis. Use equal ratios within a repeated group for basis independence. Equal
+ratios across a nearly repeated group also reduce sensitivity to changes in mode
+order and numerical rotations.
+
+Joint double diagonalization and joint impedance require strictly positive
+mass-normalized stiffness within the existing numerical tolerance. Cartesian
+double diagonalization and shared task impedance admit semidefinite stiffness
+and clamp admitted negative roundoff to zero. A zero-frequency mode contributes
+zero damping.
+
+For diagonal mass and stiffness, migrate a coordinate-indexed configuration by
+sorting its ratio assignments by `sqrt(Kᵢᵢ / Mᵢᵢ)` and applying the repeated-mode
+policy. For coupled systems, retune unequal ratios in the mass-normalized
+eigenbasis. A uniform ratio preserves the previous result within numerical
+tolerance. These semantics apply to automatic double diagonalization.
+
 ## Selecting a controller
 
 | Application input / intent | Public component |
@@ -221,6 +294,209 @@ Follow the selected component's `requirements` and typed parameters/storage; do 
 static and mass-dependent controllers based only on the robot's joint count. The
 [example parity guide](example-parity.md) records complete real-world compositions and distinguishes
 native controller output from vendor/simulator actuation.
+
+## Wrench conventions
+
+Cartesian wrench rows use `[Fx, Fy, Fz, Mx, My, Mz]`, with force in N and
+moment in N·m. A wrench has both expression axes and a reference point about
+which its moments are taken. Supply measured, desired, and feedforward wrenches
+in the configured axes about the same task point. The controller's frame
+selection describes the coordinates supplied by the caller. The caller rotates
+components and transports moments between reference points as needed. For
+`Jᵀw`, the Jacobian must express linear and angular velocity in the same axes
+and evaluate the linear velocity at the wrench reference point.
+
+| Controller | Wrench inputs and sign | Control law and command |
+|---|---|---|
+| `CartesianForceController` | The measured wrench, desired wrench, and additional feedforward all use robot-on-environment sign. | The error is desired minus measured. The controller adds the PID correction, desired-wrench feedforward, and additional feedforward, then applies shaping if enabled. The wrench command uses robot-on-environment sign. |
+| Unified force/impedance, including variable stiffness | The force term uses the direct-force convention for all three wrench inputs. | The controller adds the force and impedance contributions into a robot-on-environment wrench command. The unified torque form maps the task wrench through `Jᵀ`, adds nullspace feedback and joint bias torque, and applies magnitude and slew-rate filtering to the final joint torque in N·m. |
+| `CartesianAdmittancePoseController` | The measured disturbance uses environment-on-robot sign. Additional feedforward is a virtual drive in the same sign. | The virtual dynamics use the thresholded disturbance plus the explicit drive to produce acceleration, twist, and pose offset. |
+| `CartesianUnifiedForceAdmittanceController` | Measured and desired wrenches both use environment-on-robot sign. Additional feedforward is a virtual drive in that same sign. | The PID acts on measured minus desired, with an error deadzone. The virtual dynamics use the PID correction plus explicit feedforward and produce acceleration, twist, and pose offset. The desired wrench enters only through the force error. |
+
+In common axes about the same point, a robot-on-environment contact target
+`F_d` corresponds to a unified force/admittance desired input of `−F_d`.
+The [example parity guide](example-parity.md#example-wrench-mappings) records
+the conversions at the hardware and simulator boundaries.
+
+In the issue #8 historical reproduction at `4bb6010791c5`, the direct-force
+target was `+1 N` in robot-on-environment sign, with `Kp = 2`, unit shaping,
+and zero remaining gains and additional feedforward. The observed command was
+`1 + 2 × (1 − (−1)) = 5 N` for a synthetic `−1 N` measurement, representing
+the opposite convention. A matching `+1 N` measurement gives
+`1 + 2 × (1 − 1) = 1 N` by calculation in the historical issue. These cases
+illustrate sensitivity to the API input sign. Establishing the physical sign
+of a vendor signal requires a separate measurement.
+
+## Direct-force authority and anti-windup
+
+Use `CartesianForceController::step` in C++ or `CartesianForceController.step`
+in Python for the unconstrained PID regulator. It integrates wrench error
+independently of pose shaping and has the existing first-tick behavior
+where `initial_output` seeds the state and the first command omits the integral term.
+The stateless force-command equation combines the supplied terms and shaping.
+Use `step_with_authority` with `ForceAuthorityInputs` to gate or replace the
+integrated error and select command directions. A full reset of force and safety
+history is required before the first authority tick and before switching methods.
+Within a method, a masked reset restarts the selected rows. Prepare and Python
+construction bind caller-owned history.
+
+Both methods accept float32 or float64. P, D and I can independently be shared
+diagonal `[6]`, shared dense `[6,6]`, per-batch diagonal `[B,6]`, or per-batch
+dense `[B,6,6]`. Set batching explicitly with `shared` or `per_batch`, including
+when the batch size is six. A dense gain maps each input axis (column) into output
+axes (rows).
+
+| Field | Packed shape and dtype | Meaning |
+|---|---|---|
+| `direction_mask` | `[B,6]` bool | Selects final output directions after PID, desired force, feedforward and shaping. |
+| `contact_active` | `[B]` bool | An inactive row commands zero and holds its integral unless overridden. |
+| `integration_allowed` | `[B,6]` bool | Restricts integration in downstream-limited directions while preserving the requested wrench. |
+| `integral_override`, `integral_override_mask` | `[B,6]` controller dtype and `[B]` bool | Supply together to replace the whole integral of each marked row, including inactive rows. |
+
+Supply these optional views on the configured device. In Python, omit them
+or pass `None`. Omitted authority masks enable every row and direction.
+Overrides use integrated wrench-error units (N·s and N·m·s) and the configured
+task axes and wrench reference point. All wrench signals use robot-on-environment
+sign and the order `[Fx, Fy, Fz, Mx, My, Mz]`. Use seconds for `dt`.
+Keep borrowed CUDA tick views, parameters and storage live through stream
+completion, and serialize operations sharing mutable history.
+
+Integration advances in a coordinate only when its direction and all output
+directions coupled to it by nonzero I gains have active contact, are selected,
+have unit shaping, and allow downstream integration. Partial shaping therefore
+attenuates the wrench and holds the affected integral coordinates. The first
+valid tick uses the initial seed immediately and has zero derivative and zero
+integral increment. Valid ticks always sample raw error for differentiation.
+An eligible coordinate saves the current error for trapezoidal integration.
+A held coordinate retains its integral and clears its previous integration
+sample. An override takes precedence over seeding and integration, applies on
+the current tick, and clears all integration samples for the row. With constant
+error, the first eligible tick after a hold or override adds half of
+`dt × error`. Recovery restores the retained integral contribution unless the
+application supplies a new seed.
+
+For example, a limiter that clamps a 1.4 N request to 1.2 N on tick k can
+clear `integration_allowed` for that direction on tick k+1. Alternatively, it can
+supply a replacement integral based on the applied command. With a 1 N desired
+wrench, unit diagonal I gain, and zero other contributions, a seed of 0.2 N·s
+requests 1.2 N. Joint-space limits can use application-chosen integral seeds
+when there is no unique applied task wrench. Supply known downstream limits and
+contact state before the tick. Clearing `direction_mask` suppresses that
+direction's complete output even with zero PID gains. The downstream integration
+mask leaves selection and the desired and additional feedforward terms intact.
+
+Numerical faults preserve the force histories for the affected row. A
+configured hold-last policy may emit cached components within its hold budget
+when contact, selection and unit shaping permit them. Fault-time vetoes clear
+those components from the cache, and invalid shaping clears the whole row.
+Restoring authority during another fault leaves cleared components at zero.
+Each fault consumes one step of existing valid history's hold budget and
+`OutputHeld` indicates that at least one nonzero cached component was emitted.
+A valid tick refreshes the cache.
+
+## Finite-rotation Cartesian admittance
+
+Both prepared admittance controllers store `pose_offset = [d, phi]`. The relative
+displacement `d` is in metres at the TCP. The rotation vector `phi` is in radians
+and represents `Q = Exp_SO3(phi)`. Both use the configured task axes. The stored
+rotation uses the principal angle in `[0, pi]`. At a half-turn, the largest-magnitude
+axis component is positive, with ties resolved in x, y, z order. The coordinates
+can jump across this chart boundary while the orientation remains continuous.
+Translational and rotational feedback use separate Cartesian and SO(3) errors.
+
+The virtual endpoint `state.twist = [u, omega]` contains the relative TCP linear
+velocity in m/s and the spatial angular velocity in rad/s, both in task axes.
+Here `u = d_dot` and `Q_dot = hat(omega) Q`. Virtual acceleration is in m/s² and
+rad/s² at the TCP in the same axes. Apply forces in N and moments in Nm at that
+point. The standalone controller integrates acceleration into the endpoint by
+the trapezoidal rule. The fused controller uses forward Euler. After bounding
+the endpoint, both controllers use the mean of the starting and ending twists.
+For step duration `dt` in seconds, they advance translation by `dt * mean(u)`
+and orientation by left multiplication, `Q_end = Exp_SO3(dt * mean(omega)) Q_start`.
+Pose limits project the resulting displacement and principal rotation vector
+component by component.
+
+### Command storage and state lifecycle
+
+Allocate a separate zero-initialized, contiguous writable `[batch_size, 6]`
+`command_twist` array in the configured dtype and device. Include its C++
+`write_view` as the last field of either controller's `Storage`. This Python example
+allocates the buffer for a CPU controller using float64.
+
+```python
+command_twist = np.zeros((config.batch_size, 6), dtype=np.float64)
+storage = CartesianAdmittanceStorage(output=output, state=state, command_twist=command_twist)
+```
+
+The fused storage takes the same field and nests the virtual endpoint under
+`state.admittance.twist`. Keep all buffers alive for the prepared controller and
+use separate memory for each mutable role. Read the command via C++
+`outputs().commanded_twist` or Python `.twist`. Both are views of
+`command_twist`. Read the virtual endpoint through the caller-owned state.
+
+Command twist describes the preceding accepted interval in the supplied task
+coordinates. Its linear part is `(d_end - d_start) / dt`. Its angular part is
+`Log_SO3(Q_end Q_start^T) / dt`, decoded from the stored pose samples. This
+principal increment recovers the direction and rate of a fixed-axis step when
+the unwrapped increment is below `pi`. A projected step uses its accepted
+pose, including the first clipped step and subsequent steps held at the limit.
+A rejected numerical row holds controller state and publishes zero command
+twist. The acceleration output follows its configured safety policy.
+
+Prepare attaches buffers and preserves seed values. Start with zero state for
+relative identity, or seed a finite displacement, rotation vector and geometric
+endpoint. If either standalone history flag is clear, the first valid call
+canonicalizes the seed and primes both histories with the current bounded
+acceleration and the seeded endpoint. This call publishes zero command twist
+and applies motion limits starting with the first advancing interval. For an
+immediate advancing interval, seed the previous bounded acceleration in
+`twist_previous_signal` and set both flags. `pose_previous_signal` mirrors the
+endpoint and needs no seed. The fused controller advances on its first valid
+call and saves the starting pose and endpoint as snapshots. A masked reset
+zeros the relative pose, endpoint, command and histories for selected rows,
+including fused PID history. The next standalone step primes again and the
+next fused step advances. Queue initialization, preparation, reset, seed writes and
+steps on one CUDA stream or order them with stream events.
+
+Rebuild native callers with the new storage field. Python callers add
+`command_twist` when constructing storage. When migrating saved states,
+preserve the seed orientation `Exp_SO3(phi_old)`. If the angular entries
+previously held coordinate derivatives, convert them to
+`omega = J_l(phi_old) phi_dot_old` before canonicalizing `phi_old`. Here
+`J_l(phi) = I + (1-cos(theta))/theta² * hat(phi) +
+(theta-sin(theta))/theta³ * hat(phi)²`, with the continuous limit at zero
+and `theta = norm(phi)`. Keep angular entries already expressed as spatial
+angular velocity. Re-prime the standalone histories or seed the previous
+bounded geometric acceleration explicitly.
+
+### Reference motion and TCP transport
+
+For a reference pose `(p_r, R_r)` and twist `(v_r, omega_r)`, express the
+reference twist in the output frame and take `v_r` at the reference TCP.
+Let `A` rotate task axes into the output frame and let `omega_A` be the
+angular velocity of those axes in the output frame. With `r = A d` and
+`S = A Q A^T`, compose
+
+```text
+p_cmd = p_r + r
+R_cmd = S R_r
+v_cmd = v_r + omega_A × r + A u
+omega_cmd = omega_A + A omega + S (omega_r - omega_A)
+```
+
+The last two equations use instantaneous relative velocity. Base-aligned axes
+have `A = I` and `omega_A = 0`. Reference-attached axes have `A = R_r` and
+`omega_A = omega_r`, giving `R_cmd = R_r Q`. Zero relative state and velocity
+produce the reference pose and twist. With the fixed base-aligned references
+used by the examples, rotation alone leaves the TCP position unchanged even
+away from the origin.
+
+For sampled velocity with a moving reference, compose the accepted relative
+pose and the corresponding reference and axes at each endpoint. Take the TCP
+position difference and principal left orientation increment of those composed
+samples over `dt`. This also accounts for finite reference motion and a projected
+relative step. Use the post-reset relative identity as the next interval's
+starting sample and keep the reference on its own timeline.
 
 ## Reset, updates and concurrency
 

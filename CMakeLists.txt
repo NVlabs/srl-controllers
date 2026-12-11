@@ -189,7 +189,9 @@ if(ENABLE_TESTS)
     COMMAND ${CMAKE_COMMAND}
       "-DLIBRARY_FILE=$<TARGET_FILE:nvidia_srl_controllers>"
       "-DNM_TOOL=${CMAKE_NM}"
+      "-DTARGET_IS_APPLE=$<BOOL:${APPLE}>"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/exported_surface_contract_test.cmake"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
   )
   add_test(
     NAME nvidia_srl_controllers_franka_version_selection

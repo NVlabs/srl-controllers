@@ -80,6 +80,10 @@ class Equation:
 def equations():
     """Generate equations from the canonical API schema."""
     source = (ROOT / "include/nvidia/srl/controllers/equations.hpp").read_text()
+    # Private host/device implementation helpers are outside the checked equation surface.
+    source = re.sub(
+        r"^namespace (\w+_detail) \{.*?^\}  // namespace \1$", "", source, flags=re.M | re.S
+    )
     return [
         Equation(
             name,

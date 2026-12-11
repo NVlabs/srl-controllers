@@ -218,7 +218,7 @@ def prepare_components(
                 api.CartesianUnifiedForceAdmittanceController,
                 parameters,
                 api.CartesianUnifiedForceAdmittanceStorage(
-                    output(6), api.UnifiedForceAdmittanceState(pid, state)
+                    output(6), api.UnifiedForceAdmittanceState(pid, state), zeros((n, 6))
                 ),
             )
         else:
@@ -233,7 +233,7 @@ def prepare_components(
                     None,
                     None,
                 ),
-                api.CartesianAdmittanceStorage(output(6), state),
+                api.CartesianAdmittanceStorage(output(6), state, zeros((n, 6))),
             )
             if profile.command_mode == "pose":
                 controller = admittance

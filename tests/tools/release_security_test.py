@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 ROOT = Path(__file__).resolve().parents[2]
+RELEASE_CI = ROOT / "ci/release-scans.gitlab-ci.yml"
 
 
 def load(name, path):
@@ -30,7 +31,7 @@ XML = load("secure_xml", "tools/verify_cuda_python_tests.py")
 
 class ReleaseSecurityTest(unittest.TestCase):
     def test_git_only_bootstraps_have_no_archive_variable_or_extraction(self):
-        text = (ROOT / ".gitlab-ci.yml").read_text()
+        text = RELEASE_CI.read_text()
         count = 0
         pattern = r"python3 -I - <<'PY'\n(.*?)(?:^\s*PY$)"
         for match in re.finditer(pattern, text, re.MULTILINE | re.DOTALL):
@@ -54,7 +55,7 @@ class ReleaseSecurityTest(unittest.TestCase):
             "XML_REPORT_SOURCE": (ROOT / "tools/verify_cuda_python_tests.py").read_text(),
         }
         counts = dict.fromkeys(expected, 0)
-        for line in (ROOT / ".gitlab-ci.yml").read_text().splitlines():
+        for line in RELEASE_CI.read_text().splitlines():
             name, separator, value = line.strip().partition(" = ")
             if separator and name in expected:
                 self.assertEqual(ast.literal_eval(value), expected[name], name)

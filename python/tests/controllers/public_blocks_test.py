@@ -261,3 +261,383 @@ def test_signal_requirements_reject_overflow_before_emitting_descriptors():
     config = ctl.SignalBlockConfig(ctl.Device.CPU, ctl.DType.FLOAT64, 1, 2**63)
     with pytest.raises(ValueError, match="overflow"):
         ctl.DifferentiatorBlock.requirements(config)
+
+
+def _factorization_case(
+    name: str, dtype: type[np.floating]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return independent exact-root fixtures, including a negative quadratic-form direction."""
+    mass = np.eye(6, dtype=dtype)
+    mass[1, 1] = 100
+    stiffness = np.eye(6, dtype=dtype)
+    factors = np.ones(6, dtype=dtype)
+    expected = np.diag([2, 20, 2, 2, 2, 2]).astype(dtype)
+    if name in ("indefinite", "noncommuting"):
+        stiffness[:2, :2] = [[5, 12], [12, 29]] if name == "indefinite" else [[2, 6], [6, 26]]
+        off = 22 if name == "indefinite" else 11
+        expected[:2, :2] = [[2, off], [off, 100]]
+    elif name == "diagonal":
+        roots_m = np.arange(1, 7, dtype=dtype)
+        roots_k = roots_m[::-1]
+        mass = np.diag(roots_m**2)
+        stiffness = np.diag(roots_k**2)
+        factors = roots_m / 4
+        expected = np.diag(2 * roots_m * roots_k * factors)
+    elif name == "dense_commuting":
+        # Roots [[2,1],[1,2]] and [[3,1],[1,3]] commute; D=2*sqrt(M)*sqrt(K).
+        mass[:2, :2] = [[5, 4], [4, 5]]
+        stiffness[:2, :2] = [[10, 6], [6, 10]]
+        expected[:2, :2] = [[14, 10], [10, 14]]
+    elif name == "zero_factors":
+        factors.fill(0)
+        expected.fill(0)
+    elif name == "zero_stiffness":
+        stiffness.fill(0)
+        expected.fill(0)
+    elif name == "rank_deficient":
+        stiffness[0, 0] = 0
+        expected[0, 0] = 0
+    else:
+        raise AssertionError(f"Unknown factorization fixture: {name}")
+    return mass, stiffness, factors, expected
+
+
+def _psd_relative_tolerance(dtype: type[np.floating]) -> float:
+    """Documented dtype-relative admission tolerance, with no absolute floor."""
+    epsilon = float(np.finfo(dtype).eps)
+    return 54 * epsilon / (1 - 6 * epsilon)
+
+
+def _spectrum_with_error(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute an independent spectrum and bound residual, orthogonality and arithmetic error."""
+    symmetric = (matrix.astype(np.float64) + matrix.astype(np.float64).T) / 2
+    values, vectors = np.linalg.eigh(symmetric)
+    scale = float(np.linalg.norm(symmetric, ord=2))
+    residual = float(np.linalg.norm(symmetric @ vectors - vectors * values, ord=2))
+    orthogonality = float(np.linalg.norm(vectors.T @ vectors - np.eye(6), ord=2))
+    error = float(residual + scale * orthogonality + 8 * np.finfo(np.float64).eps * scale)
+    return values, vectors, error
+
+
+def _rounded_boundary_case(
+    dtype: type[np.floating], multiple: float, scale: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Classify the rounded K using an analytic 2x2 root, independent of library Jacobi."""
+    eta = _psd_relative_tolerance(dtype)
+    # Extended precision preserves the tiny float64 displacement before rounding the input K.
+    delta = np.longdouble(102) * multiple * eta / (1 - np.longdouble(multiple) * eta)
+    b = np.sqrt((2 + delta) * (100 + delta)) / 11
+    stiffness = np.eye(6, dtype=dtype)
+    stiffness[:2, :2] = np.array([[1 + b * b, 6 * b], [6 * b, 25 + b * b]], dtype=dtype)
+    a, off, c = (np.longdouble(stiffness[i, j]) for i, j in ((0, 0), (0, 1), (1, 1)))
+    root_det = np.sqrt(a * c - off * off)
+    divisor = np.sqrt(a + c + 2 * root_det)
+    expected = np.eye(6, dtype=np.float64) * (2 * scale)
+    expected[:2, :2] = (
+        np.array(
+            [[2 * (a + root_det), 11 * off], [11 * off, 20 * (c + root_det)]],
+            dtype=np.float64,
+        )
+        / float(divisor)
+        * scale
+    )
+    eigenvalues, _, oracle_error = _spectrum_with_error(expected)
+    # Account separately for extended-precision root arithmetic and conversion to float64.
+    radius = float(np.max(np.abs(eigenvalues)))
+    oracle_error += float(
+        (16 * np.finfo(np.longdouble).eps + 4 * np.finfo(np.float64).eps) * radius
+    )
+    margin = float(eigenvalues[0]) + eta * radius
+    assert abs(margin) > oracle_error, "Rounded fixture is too close to the PSD boundary"
+    assert (margin > 0) == (multiple < 1), "Rounding changed the intended fixture classification"
+    mass = np.diag([1, 100, 1, 1, 1, 1]).astype(dtype)
+    return mass, stiffness, expected, margin > 0
+
+
+def _factorization_block(runtime, dtype, factors, per_batch, policy=ctl.SafeOutputPolicy.ZERO):
+    config = dataclasses.replace(
+        config_for("CartesianDampingFactorizationDesign", 2, dtype),
+        device=runtime.device,
+        safe_output_policy=policy,
+        max_hold_steps=2,
+    )
+    storage = storage_for("CartesianDampingFactorizationDesign", config, runtime.zeros)
+    # Distinct per-row factors exercise batching without changing matrix admission.
+    values = np.stack([factors, factors / 2]) if per_batch else factors
+    parameters = runtime.tree(
+        ctl.CartesianDampingFactorizationDesignParameters(
+            (ctl.per_batch if per_batch else ctl.shared)(values)
+        )
+    )
+    block = ctl.CartesianDampingFactorizationDesign(
+        config, parameters, storage, context=runtime.context
+    )
+    block.reset(context=runtime.context)
+    return block, parameters
+
+
+def _factorization_step(runtime, block, mass, stiffness, error):
+    inputs = [runtime.array(np.ascontiguousarray(value)) for value in (error, mass, stiffness)]
+
+    def step():
+        assert block.step(*inputs, context=runtime.context) is None
+
+    runtime.captured_step(step)
+    return runtime.numpy(block.output).copy(), runtime.numpy(block.status).copy()
+
+
+def _assert_numerical_dissipativity(matrix: np.ndarray, dtype: type[np.floating]) -> None:
+    """Check matrix admission and stationary-reference power without a pole-stability oracle."""
+    eigenvalues, directions, oracle_error = _spectrum_with_error(matrix)
+    bound = _psd_relative_tolerance(dtype) * float(np.max(np.abs(eigenvalues)))
+    assert eigenvalues[0] >= -bound - oracle_error
+    np.testing.assert_allclose(matrix, matrix.T, rtol=0, atol=oracle_error)
+    for velocity in directions.T:
+        # w = D e, with e = -v at a stationary reference.
+        power = float(velocity @ (matrix @ -velocity))
+        assert power <= bound * float(velocity @ velocity) + oracle_error
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("per_batch", [False, True], ids=["shared", "per_batch"])
+@pytest.mark.parametrize("zero_velocity", [False, True], ids=["moving", "stationary"])
+def test_factorization_rejects_indefinite_matrix_at_any_velocity(
+    runtime, dtype, per_batch, zero_velocity
+):
+    mass, stiffness, factors, indefinite = _factorization_case("indefinite", dtype)
+    witness = np.array([1, -0.2, 0, 0, 0, 0])
+    assert witness @ indefinite.astype(np.float64) @ witness == pytest.approx(-2.8)
+    assert np.linalg.eigvalsh(mass.astype(np.float64)).min() > 0
+    assert np.linalg.eigvalsh(stiffness.astype(np.float64)).min() > 0
+    assert not np.allclose(mass @ stiffness, stiffness @ mass)
+    block, _ = _factorization_block(runtime, dtype, factors, per_batch)
+    masses = np.stack([mass, mass])
+    stiffnesses = np.stack([stiffness, np.eye(6, dtype=dtype)])
+    error = np.zeros((2, 6), dtype=dtype) if zero_velocity else np.ones((2, 6), dtype=dtype)
+    output, status = _factorization_step(runtime, block, masses, stiffnesses, error)
+    fault = np.uint64(ctl.STATUS_INVALID_INPUT | ctl.STATUS_SAFE_MODE | ctl.STATUS_NO_VALID_OUTPUT)
+    np.testing.assert_array_equal(status, [fault, np.uint64(0)])
+    np.testing.assert_array_equal(output[0], 0)
+    np.testing.assert_allclose(
+        output[1], np.array([2, 20, 2, 2, 2, 2]) * error[1] / (2 if per_batch else 1)
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("per_batch", [False, True], ids=["shared", "per_batch"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "noncommuting",
+        "diagonal",
+        "dense_commuting",
+        "zero_factors",
+        "zero_stiffness",
+        "rank_deficient",
+    ],
+)
+def test_factorization_accepted_matrix_and_stationary_power(runtime, dtype, per_batch, case):
+    mass, stiffness, factors, expected = _factorization_case(case, dtype)
+    block, _ = _factorization_block(runtime, dtype, factors, per_batch)
+    matrices = np.empty((2, 6, 6), dtype=np.float64)
+    masses, stiffnesses = np.stack([mass, mass]), np.stack([stiffness, stiffness])
+    for col in range(6):
+        error = np.zeros((2, 6), dtype=dtype)
+        error[:, col] = 1
+        output, status = _factorization_step(runtime, block, masses, stiffnesses, error)
+        np.testing.assert_array_equal(status, 0)
+        matrices[:, :, col] = output
+    for row, reconstructed in enumerate(matrices):
+        reference = expected / (2 if row == 1 and per_batch else 1)
+        np.testing.assert_allclose(
+            reconstructed,
+            reference,
+            rtol=128 * np.finfo(dtype).eps,
+            atol=128 * np.finfo(dtype).eps * float(np.max(np.abs(reference))),
+        )
+        _assert_numerical_dissipativity(reconstructed, dtype)
+    # Observe the public wrench at the most sensitive direction, not only the reconstructed D.
+    _, vectors, _ = _spectrum_with_error(matrices[0])
+    velocity = vectors[:, 0].astype(dtype)
+    error = np.stack([-velocity, -velocity])
+    output, status = _factorization_step(runtime, block, masses, stiffnesses, error)
+    np.testing.assert_array_equal(status, 0)
+    for row in range(2):
+        bound = _psd_relative_tolerance(dtype) * np.linalg.norm(matrices[row], ord=2)
+        evaluation_error = 16 * np.finfo(dtype).eps * np.linalg.norm(matrices[row], ord=2)
+        assert float(velocity.astype(np.float64) @ output[row]) <= bound + evaluation_error
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("per_batch", [False, True], ids=["shared", "per_batch"])
+@pytest.mark.parametrize("multiple", [0.25, 2.0], ids=["within_tolerance", "outside_tolerance"])
+@pytest.mark.parametrize("scale", [2.0**-8, 1.0, 2.0**8], ids=["small", "unit", "large"])
+def test_factorization_rounded_relative_psd_boundary(runtime, dtype, per_batch, multiple, scale):
+    mass, stiffness, expected, accepted = _rounded_boundary_case(dtype, multiple, scale)
+    factors = np.full(6, scale, dtype=dtype)
+    block, _ = _factorization_block(runtime, dtype, factors, per_batch)
+    reconstructed = np.empty((2, 6, 6), dtype=np.float64)
+    for col in range(6):
+        error = np.zeros((2, 6), dtype=dtype)
+        error[:, col] = 1
+        output, status = _factorization_step(
+            runtime, block, np.stack([mass, mass]), np.stack([stiffness, stiffness]), error
+        )
+        if accepted:
+            np.testing.assert_array_equal(status, 0)
+            reconstructed[:, :, col] = output
+        else:
+            fault = np.uint64(
+                ctl.STATUS_INVALID_INPUT | ctl.STATUS_SAFE_MODE | ctl.STATUS_NO_VALID_OUTPUT
+            )
+            np.testing.assert_array_equal(status, fault)
+            np.testing.assert_array_equal(output, 0)
+    if accepted:
+        for row, matrix in enumerate(reconstructed):
+            reference = expected / (2 if row == 1 and per_batch else 1)
+            np.testing.assert_allclose(
+                matrix,
+                reference,
+                rtol=128 * np.finfo(dtype).eps,
+                atol=128 * np.finfo(dtype).eps * float(np.max(np.abs(reference))),
+            )
+            _assert_numerical_dissipativity(matrix, dtype)
+            # Tolerance acceptance preserves the small negative direction; it does not clip it.
+            values, _, error = _spectrum_with_error(matrix)
+            assert values[0] < -error
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("per_batch", [False, True], ids=["shared", "per_batch"])
+@pytest.mark.parametrize(
+    "policy", [ctl.SafeOutputPolicy.ZERO, ctl.SafeOutputPolicy.HOLD_LAST_VALID]
+)
+def test_factorization_history_budget_recovery_and_selective_reset(
+    runtime, dtype, per_batch, policy
+):
+    mass, good, factors, _ = _factorization_case("noncommuting", dtype)
+    _, bad, _, _ = _factorization_case("indefinite", dtype)
+    block, parameters = _factorization_block(runtime, dtype, factors, per_batch, policy)
+    masses = np.stack([mass, mass])
+    mixed = np.stack([bad, good])
+    error = np.ones((2, 6), dtype=dtype)
+    rejected = np.uint64(ctl.STATUS_INVALID_INPUT | ctl.STATUS_SAFE_MODE)
+    output, status = _factorization_step(runtime, block, masses, mixed, error)
+    assert status[0] == rejected | np.uint64(ctl.STATUS_NO_VALID_OUTPUT)
+    assert status[1] == 0
+    np.testing.assert_array_equal(output[0], 0)
+    baseline, status = _factorization_step(runtime, block, masses, np.stack([good, good]), error)
+    np.testing.assert_array_equal(status, 0)
+    safety = block.storage.output.safety
+    for failure in range(1, 4):
+        held = policy == ctl.SafeOutputPolicy.HOLD_LAST_VALID and failure <= 2
+        extra = (
+            (ctl.STATUS_OUTPUT_HELD if held else ctl.STATUS_HOLD_EXPIRED)
+            if policy == ctl.SafeOutputPolicy.HOLD_LAST_VALID
+            else 0
+        )
+        output, status = _factorization_step(runtime, block, masses, mixed, -error)
+        np.testing.assert_array_equal(status, [rejected | np.uint64(extra), np.uint64(0)])
+        np.testing.assert_array_equal(output[0], baseline[0] if held else np.zeros(6))
+        np.testing.assert_allclose(output[1], -baseline[1])
+        np.testing.assert_array_equal(runtime.numpy(safety.last_valid_output)[0], baseline[0])
+        np.testing.assert_array_equal(runtime.numpy(safety.hold_count), [failure, 0])
+        np.testing.assert_array_equal(runtime.numpy(safety.valid_mask), True)
+        # Reapplication must retain history and must not replenish the exhausted hold budget.
+        block.apply_parameters(parameters, context=runtime.context)
+    recovered, status = _factorization_step(
+        runtime, block, masses, np.stack([good, good]), 2 * error
+    )
+    np.testing.assert_array_equal(status, 0)
+    np.testing.assert_allclose(recovered, 2 * baseline)
+    np.testing.assert_array_equal(runtime.numpy(safety.hold_count), 0)
+    # Recovery replenishes the budget; the next rejection can hold the NEW command.
+    output, status = _factorization_step(runtime, block, masses, mixed, error)
+    np.testing.assert_array_equal(
+        output[0], recovered[0] if policy == ctl.SafeOutputPolicy.HOLD_LAST_VALID else np.zeros(6)
+    )
+    assert status[0] == rejected | np.uint64(
+        ctl.STATUS_OUTPUT_HELD if policy == ctl.SafeOutputPolicy.HOLD_LAST_VALID else 0
+    )
+    block.reset(runtime.array(np.array([True, False])), context=runtime.context)
+    output, status = _factorization_step(runtime, block, masses, mixed, error)
+    np.testing.assert_array_equal(
+        status, [rejected | np.uint64(ctl.STATUS_NO_VALID_OUTPUT), np.uint64(0)]
+    )
+    np.testing.assert_array_equal(output[0], 0)
+    np.testing.assert_allclose(output[1], baseline[1])
+    np.testing.assert_array_equal(runtime.numpy(safety.valid_mask), [False, True])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("per_batch", [False, True], ids=["shared", "per_batch"])
+@pytest.mark.parametrize("bad_factor", [-1.0, np.nan, np.inf], ids=["negative", "nan", "infinite"])
+def test_factorization_preserves_parameter_faults(runtime, dtype, per_batch, bad_factor):
+    mass, stiffness, factors, _ = _factorization_case("noncommuting", dtype)
+    factors[0] = bad_factor
+    block, _ = _factorization_block(runtime, dtype, factors, per_batch)
+    output, status = _factorization_step(
+        runtime,
+        block,
+        np.stack([mass, mass]),
+        np.stack([stiffness, stiffness]),
+        np.ones((2, 6), dtype=dtype),
+    )
+    fault = np.uint64(
+        ctl.STATUS_INVALID_PARAMETER | ctl.STATUS_SAFE_MODE | ctl.STATUS_NO_VALID_OUTPUT
+    )
+    np.testing.assert_array_equal(status, fault)
+    np.testing.assert_array_equal(output, 0)
+    np.testing.assert_array_equal(
+        runtime.numpy(block.storage.output.parameter_status), ctl.STATUS_INVALID_PARAMETER
+    )
+
+    # A valid replacement clears the parameter fault and allows normal matrix admission again.
+    factors.fill(1)
+    values = np.stack([factors, factors / 2]) if per_batch else factors
+    parameters = runtime.tree(
+        ctl.CartesianDampingFactorizationDesignParameters(
+            (ctl.per_batch if per_batch else ctl.shared)(values)
+        )
+    )
+    block.apply_parameters(parameters, context=runtime.context)
+    _, status = _factorization_step(
+        runtime,
+        block,
+        np.stack([mass, mass]),
+        np.stack([stiffness, stiffness]),
+        np.ones((2, 6), dtype=dtype),
+    )
+    np.testing.assert_array_equal(status, 0)
+    np.testing.assert_array_equal(runtime.numpy(block.storage.output.parameter_status), 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["float32", "float64"])
+@pytest.mark.parametrize("field", ["velocity", "mass", "stiffness"])
+def test_factorization_preserves_nonfinite_input_faults(runtime, dtype, field):
+    mass, stiffness, factors, _ = _factorization_case("noncommuting", dtype)
+    block, _ = _factorization_block(runtime, dtype, factors, False)
+    error, masses, stiffnesses = (
+        np.ones((2, 6), dtype=dtype),
+        np.stack([mass, mass]),
+        np.stack([stiffness, stiffness]),
+    )
+    values = {"velocity": error, "mass": masses, "stiffness": stiffnesses}
+    values[field].reshape(2, -1)[0, -1] = np.nan
+    output, status = _factorization_step(runtime, block, masses, stiffnesses, error)
+    assert status[0] & np.uint64(ctl.STATUS_NON_FINITE_INPUT | ctl.STATUS_SAFE_MODE) == np.uint64(
+        ctl.STATUS_NON_FINITE_INPUT | ctl.STATUS_SAFE_MODE
+    )
+    assert status[1] == 0
+    np.testing.assert_array_equal(output[0], 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["float32", "float64"])
+def test_factorization_structural_failure_raises(runtime, dtype):
+    mass, stiffness, factors, _ = _factorization_case("noncommuting", dtype)
+    block, _ = _factorization_block(runtime, dtype, factors, False)
+    error = runtime.array(np.ones((2, 5), dtype=dtype))
+    masses = runtime.array(np.stack([mass, mass]))
+    stiffnesses = runtime.array(np.stack([stiffness, stiffness]))
+    with pytest.raises(ValueError):
+        block.step(error, masses, stiffnesses, context=runtime.context)

@@ -277,7 +277,7 @@ int main(int argc, char** argv) {
       return EXIT_FAILURE;
     }
     const franka::RobotState initial_state = robot.readOnce();
-    if (!franka_example::state_is_finite(initial_state)) {
+    if (!franka_example::force_impedance_state_is_finite(initial_state)) {
       std::cerr << "Initial robot state contains a non-finite value.\n";
       return EXIT_FAILURE;
     }
@@ -288,7 +288,7 @@ int main(int argc, char** argv) {
       const auto callback_start = std::chrono::steady_clock::now();
       ++summary.samples;
       const double dt_seconds = period.toSec();
-      if (!franka_example::state_is_finite(state) || !std::isfinite(dt_seconds) ||
+      if (!franka_example::force_impedance_state_is_finite(state) || !std::isfinite(dt_seconds) ||
           dt_seconds < 0.0 || (summary.samples > 1 && dt_seconds == 0.0)) {
         summary.stop_reason = "invalid state or control period";
         franka_example::record_callback_time(callback_start, summary);
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
       const Eigen::Vector<double, 7> dq =
           Eigen::Map<const Eigen::Vector<double, 7>>(state.dq.data());
       const Eigen::Vector<double, 6> external_wrench =
-          Eigen::Map<const Eigen::Vector<double, 6>>(state.O_F_ext_hat_K.data());
+          franka_example::external_wrench_at_ee_in_base_axes(state);
       const Eigen::Vector<double, 6> pose_error =
           controllers::examples::cartesian_pose_error(desired_pose, pose);
 

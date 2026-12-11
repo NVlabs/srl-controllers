@@ -11,16 +11,30 @@ ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/controllers_test.cpp
 )
 
 list(APPEND TEST_FILES
+  ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/cartesian_damping_factorization_test.cpp
   ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/cartesian_fields_test.cpp
   ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/bimanual_controllers_test.cpp
   ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/component_core_test.cpp
   ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/public_composition_test.cpp
   ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/composite_requirements_test.cpp
+  ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/modal_damping_test.cpp
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND TEST_FILES
     ${CMAKE_SOURCE_DIR}/tests/nvidia/srl/controllers/rt_bootstrap_test.cpp)
+endif()
+
+if(ENABLE_TESTS AND ENABLE_CUDA AND ENABLE_TOOLS AND ENABLE_TENSOR_JOINT_IMPEDANCE_CUDA_BENCHMARK)
+  add_executable(nvidia_srl_controllers_modal_damping_cuda_dispatch_test
+    modal_damping_cuda_dispatch_test.cpp)
+  target_include_directories(nvidia_srl_controllers_modal_damping_cuda_dispatch_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/nvidia/srl/controllers)
+  target_link_libraries(nvidia_srl_controllers_modal_damping_cuda_dispatch_test PRIVATE
+    nvidia_srl_controllers_cuda_tools_backend CUDA::cudart GTest::gtest_main)
+  nv_set_target_compile_options(nvidia_srl_controllers_modal_damping_cuda_dispatch_test)
+  add_test(NAME nvidia_srl_controllers_modal_damping_cuda_dispatch_test
+    COMMAND nvidia_srl_controllers_modal_damping_cuda_dispatch_test)
 endif()
 
 # List dependencies for the test files here
@@ -61,6 +75,9 @@ endif()
 if(ENABLE_TESTS AND NOT TEST_FILES STREQUAL "")
   nv_add_tests(${LIB_NAME} "${TEST_FILES}" "${TEST_LINK_LIBS}")
   target_link_libraries(nvidia_srl_controllers_composite_requirements_test PRIVATE GTest::gtest_main)
+  target_link_libraries(nvidia_srl_controllers_modal_damping_test PRIVATE GTest::gtest_main)
+  target_include_directories(nvidia_srl_controllers_modal_damping_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/nvidia/srl/controllers)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
     target_link_libraries(nvidia_srl_controllers_rt_bootstrap_test PRIVATE Threads::Threads)

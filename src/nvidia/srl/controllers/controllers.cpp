@@ -26,6 +26,7 @@
 #include "nvidia/srl/controllers/tensor/torque_filter.hpp"
 #include "tensor/bimanual_task_kinematics.hpp"
 #include "tensor/common.hpp"
+#include "tensor/force_authority.hpp"
 #include "tensor/task_wrench_to_joint_torque.hpp"
 
 namespace nvidia {
@@ -147,7 +148,7 @@ bool same_shape(const MutableTensorView& left, const MutableTensorView& right) n
   return true;
 }
 
-Result validate_contiguous_view(const MutableTensorView& view,
+Result validate_contiguous_view(const TensorView& view,
                                 const ControllerConfig& config,
                                 const DType dtype,
                                 const int rank,
@@ -171,7 +172,16 @@ Result validate_contiguous_view(const MutableTensorView& view,
     expected_stride *= shape[dimension];
   }
   detail::tensor::internal::ByteSpan span;
-  return detail::tensor::internal::byte_span(view.as_const(), &span);
+  return detail::tensor::internal::byte_span(view, &span);
+}
+
+Result validate_contiguous_view(const MutableTensorView& view,
+                                const ControllerConfig& config,
+                                const DType dtype,
+                                const int rank,
+                                const std::array<std::int64_t, kMaxTensorRank>& shape,
+                                const char* message) noexcept {
+  return validate_contiguous_view(view.as_const(), config, dtype, rank, shape, message);
 }
 
 Result validate_step_signals(const ControllerConfig& config,
@@ -186,6 +196,30 @@ Result validate_step_signals(const ControllerConfig& config,
         view.shape[1] != static_cast<std::int64_t>(dimension)) {
       return invalid_view("step signals must match configured device, dtype and dimensions");
     }
+  }
+  return {};
+}
+
+Result validate_admittance_dt(const ControllerConfig& config, const TensorView& dt) noexcept {
+  const Result metadata = detail::tensor::internal::validate_tensor_metadata(dt);
+  if (!metadata.ok()) return metadata;
+  if (dt.device != config.device || dt.dtype != config.dtype ||
+      !(dt.rank == 0 ||
+        (dt.rank == 1 && dt.shape[0] >= static_cast<std::int64_t>(config.batch_size) &&
+         dt.strides[0] >= 1))) {
+    return invalid_view("dt must be a configured scalar or batch array");
+  }
+  return {};
+}
+
+Result validate_admittance_reset_mask(const ControllerConfig& config,
+                                      const TensorView& mask) noexcept {
+  if (mask.data == nullptr) return {};
+  const Result metadata = detail::tensor::internal::validate_tensor_metadata(mask);
+  if (!metadata.ok()) return metadata;
+  if (mask.device != config.device || mask.dtype != DType::kBool || mask.rank != 1 ||
+      mask.shape[0] < static_cast<std::int64_t>(config.batch_size)) {
+    return invalid_view("reset mask must be a configured bool batch array");
   }
   return {};
 }
@@ -409,6 +443,7 @@ void append_storage(StorageValidation* validation,
                     int stage,
                     int last) noexcept {
   append_output_storage(validation, storage, stage, last);
+  validation->add(storage.command_twist.as_const(), stage, last);
   validation->history({storage.state.pose_offset.as_const(),
                        storage.state.twist.as_const(),
                        storage.state.pose_previous_signal.as_const(),
@@ -422,6 +457,7 @@ void append_storage(StorageValidation* validation,
                     int stage,
                     int last) noexcept {
   append_output_storage(validation, storage, stage, last);
+  validation->add(storage.command_twist.as_const(), stage, last);
   append_force_storage(validation, storage.state.force);
   const AdmittanceStateStorage& state = storage.state.admittance;
   validation->history({state.pose_offset.as_const(),
@@ -593,6 +629,54 @@ StateView force_state(const ForceControllerStateStorage& storage,
   return StateView{entries->data(), entries->size()};
 }
 
+Result validate_force_authority(const ControllerConfig& config,
+                                const CartesianForceController::Storage& storage,
+                                const ForceAuthorityInputs& authority) noexcept {
+  if ((authority.integral_override.data == nullptr) !=
+      (authority.integral_override_mask.data == nullptr)) {
+    return invalid_view("integral override and its row mask must be supplied together");
+  }
+  using detail::tensor::internal::status_tensor;
+  using detail::tensor::internal::validate_disjoint;
+  const TensorView writable[] = {storage.command.as_const(),
+                                 status_tensor(storage.status),
+                                 status_tensor(storage.parameter_status),
+                                 storage.state.differentiator_previous_error.as_const(),
+                                 storage.state.differentiator_initialized.as_const(),
+                                 storage.state.integrator_previous_error.as_const(),
+                                 storage.state.integrated_error.as_const(),
+                                 storage.state.integrator_initialized.as_const(),
+                                 storage.safety.last_valid_output.as_const(),
+                                 storage.safety.valid_mask.as_const(),
+                                 storage.safety.hold_count.as_const()};
+  const struct {
+    TensorView view;
+    DType dtype;
+    int width;
+  } views[] = {{authority.direction_mask, DType::kBool, 6},
+               {authority.contact_active, DType::kBool, 0},
+               {authority.integration_allowed, DType::kBool, 6},
+               {authority.integral_override, config.dtype, 6},
+               {authority.integral_override_mask, DType::kBool, 0}};
+  for (const auto& input : views) {
+    if (input.view.data == nullptr) continue;
+    Result result = validate_contiguous_view(
+        input.view,
+        config,
+        input.dtype,
+        input.width == 0 ? 1 : 2,
+        {static_cast<std::int64_t>(config.batch_size), input.width, 0, 0},
+        "force authority inputs must be packed and match configured device, dtype and shape");
+    if (!result.ok()) return result;
+    for (const TensorView& output : writable) {
+      result =
+          validate_disjoint(input.view, output, "force authority input aliases writable storage");
+      if (!result.ok()) return result;
+    }
+  }
+  return {};
+}
+
 StateView unified_force_admittance_state(const UnifiedForceAdmittanceStateStorage& storage,
                                          std::array<StateEntryView, 11>* entries) noexcept {
   *entries = {
@@ -707,6 +791,17 @@ void describe_output(const ControllerConfig& config,
                         "status_flags",
                         "none"};
   requirements->output_count = 3;
+}
+
+void describe_admittance_twist(const ControllerConfig& config, Requirements* output) noexcept {
+  output->outputs[3] = TensorRequirement{"command_twist",
+                                         config.dtype,
+                                         config.device,
+                                         2,
+                                         {static_cast<std::int64_t>(config.batch_size), 6, 0, 0},
+                                         "meter_per_second_and_radian_per_second",
+                                         cartesian_frame_name(config.cartesian_frame)};
+  output->output_count = 4;
 }
 
 Result append_safety_requirements(const ControllerConfig& config,
@@ -1821,6 +1916,7 @@ Result CartesianAdmittancePoseController::requirements(const Config& config,
                           "unitless",
                           "none"};
   }
+  describe_admittance_twist(config, output);
   return append_safety_requirements(config,
                                     kCartesianDim,
                                     "meter_per_second_squared_and_radian_per_second_squared",
@@ -1841,34 +1937,15 @@ Result CartesianAdmittancePoseController::prepare(const Config& config,
   if (!result.ok()) {
     return result;
   }
-  const MutableTensorView signals[] = {storage.state.pose_offset,
-                                       storage.state.twist,
-                                       storage.state.pose_previous_signal,
-                                       storage.state.twist_previous_signal};
-  for (const MutableTensorView& signal : signals) {
-    result = validate_contiguous_view(signal,
-                                      config,
-                                      config.dtype,
-                                      2,
-                                      {static_cast<std::int64_t>(config.batch_size), 6, 0, 0},
-                                      "admittance signal state must be contiguous [batch_size,6]");
-    if (!result.ok()) {
-      return result;
-    }
-  }
-  const MutableTensorView initialized[] = {storage.state.pose_integrator_initialized,
-                                           storage.state.twist_integrator_initialized};
-  for (const MutableTensorView& mask : initialized) {
-    result = validate_contiguous_view(mask,
-                                      config,
-                                      DType::kBool,
-                                      1,
-                                      {static_cast<std::int64_t>(config.batch_size), 0, 0, 0},
-                                      "admittance initialized state must be bool [batch_size]");
-    if (!result.ok()) {
-      return result;
-    }
-  }
+  result = validate_contiguous_view(storage.command_twist,
+                                    config,
+                                    config.dtype,
+                                    2,
+                                    {static_cast<std::int64_t>(config.batch_size), 6, 0, 0},
+                                    "command_twist must be contiguous [batch_size, 6]");
+  if (!result.ok()) return result;
+  result = validate_admittance_storage(config, storage.state);
+  if (!result.ok()) return result;
   result = validate_independent_storage(storage);
   if (!result.ok()) {
     return result;
@@ -1909,11 +1986,13 @@ Result CartesianAdmittancePoseController::reset(const ResetInputs& inputs,
   if (!prepared_) {
     return invalid_argument("controller is not prepared");
   }
+  const Result mask = validate_admittance_reset_mask(config_, inputs.mask);
+  if (!mask.ok()) return mask;
   std::array<StateEntryView, 6> entries{};
   StateView state = admittance_state(storage_.state, &entries);
   detail::tensor::ScopedTensorExecutionContext scope(context);
   Result result = detail::tensor::reset_cartesian_admittance_controller(
-      config_.batch_size, state, inputs.mask, storage_.status);
+      config_.batch_size, state, inputs.mask, storage_.command_twist, storage_.status);
   return result.ok() ? reset_safety(config_, storage_, inputs) : result;
 }
 
@@ -1922,6 +2001,11 @@ Result CartesianAdmittancePoseController::step(const Inputs& inputs,
   if (!prepared_) {
     return invalid_argument("controller is not prepared");
   }
+  const Result signals =
+      validate_step_signals(config_, 6, {inputs.external_wrench, inputs.feedforward_wrench});
+  if (!signals.ok()) return signals;
+  const Result dt = validate_admittance_dt(config_, inputs.dt);
+  if (!dt.ok()) return dt;
   std::array<ParameterView, 7> parameter_entries{};
   std::size_t parameter_count = 0;
   append_parameter(
@@ -1949,6 +2033,7 @@ Result CartesianAdmittancePoseController::step(const Inputs& inputs,
       parameter_status(storage_),
       state,
       storage_.command,
+      storage_.command_twist,
       storage_.status);
   return finish_step(result, config_, storage_);
 }
@@ -2186,8 +2271,35 @@ Result CartesianForceController::reset(const ResetInputs& inputs,
 
 Result CartesianForceController::step(const Inputs& inputs,
                                       const ExecutionContext context) noexcept {
+  return step_impl(inputs, nullptr, context);
+}
+
+Result CartesianForceController::step_with_authority(const Inputs& inputs,
+                                                     const ForceAuthorityInputs& authority,
+                                                     const ExecutionContext context) noexcept {
+  return step_impl(inputs, &authority, context);
+}
+
+Result CartesianForceController::step_impl(const Inputs& inputs,
+                                           const ForceAuthorityInputs* authority,
+                                           const ExecutionContext context) noexcept {
   if (!prepared_) {
     return invalid_argument("controller is not prepared");
+  }
+  detail::tensor::ForceAuthorityStep authority_step{};
+  if (authority != nullptr) {
+    Result result = validate_force_authority(config_, storage_, *authority);
+    if (!result.ok()) return result;
+    result = validate_step_signals(config_,
+                                   kCartesianDim,
+                                   {inputs.external_wrench,
+                                    inputs.desired_wrench,
+                                    inputs.feedforward_wrench,
+                                    inputs.pose_error});
+    if (!result.ok()) return result;
+    result = validate_admittance_dt(config_, inputs.dt);
+    if (!result.ok()) return result;
+    authority_step = {*authority, storage_.safety, config_.safety};
   }
   std::array<ParameterView, 6> parameter_entries{};
   std::size_t parameter_count = 0;
@@ -2206,8 +2318,9 @@ Result CartesianForceController::step(const Inputs& inputs,
       parameter_status(storage_),
       state,
       storage_.command,
-      storage_.status);
-  return finish_step(result, config_, storage_);
+      storage_.status,
+      authority == nullptr ? nullptr : &authority_step);
+  return authority == nullptr ? finish_step(result, config_, storage_) : result;
 }
 
 Result StaticJointImpedanceController::requirements(const Config& config,
@@ -2420,6 +2533,7 @@ Result CartesianUnifiedForceAdmittanceController::requirements(const Config& con
         flag ? "unitless" : "cartesian_state",
         flag ? "none" : cartesian_frame_name(config.cartesian_frame)};
   }
+  describe_admittance_twist(config, output);
   return append_safety_requirements(config,
                                     6,
                                     "meter_per_second_squared_and_radian_per_second_squared",
@@ -2435,6 +2549,13 @@ Result CartesianUnifiedForceAdmittanceController::prepare(const Config& config,
   Result result = validate_cartesian_config(config, false);
   if (!result.ok()) return result;
   result = validate_storage(config, storage, 6);
+  if (!result.ok()) return result;
+  result = validate_contiguous_view(storage.command_twist,
+                                    config,
+                                    config.dtype,
+                                    2,
+                                    {static_cast<std::int64_t>(config.batch_size), 6, 0, 0},
+                                    "command_twist must be contiguous [batch_size, 6]");
   if (!result.ok()) return result;
   result = validate_force_storage(config, storage.state.force);
   if (!result.ok()) return result;
@@ -2480,11 +2601,13 @@ Result CartesianUnifiedForceAdmittanceController::apply_parameters(
 Result CartesianUnifiedForceAdmittanceController::reset(const ResetInputs& inputs,
                                                         const ExecutionContext context) noexcept {
   if (!prepared_) return invalid_argument("controller is not prepared");
+  const Result mask = validate_admittance_reset_mask(config_, inputs.mask);
+  if (!mask.ok()) return mask;
   std::array<StateEntryView, 11> entries{};
   StateView state = unified_force_admittance_state(storage_.state, &entries);
   detail::tensor::ScopedTensorExecutionContext scope(context);
   Result result = detail::tensor::reset_unified_force_admittance(
-      config_.batch_size, state, inputs.mask, storage_.status);
+      config_.batch_size, state, inputs.mask, storage_.command_twist, storage_.status);
   return result.ok() ? reset_safety(config_, storage_, inputs) : result;
 }
 
@@ -2494,15 +2617,8 @@ Result CartesianUnifiedForceAdmittanceController::step(const Inputs& inputs,
   const Result signals = validate_step_signals(
       config_, 6, {inputs.desired_wrench, inputs.external_wrench, inputs.feedforward_wrench});
   if (!signals.ok()) return signals;
-  const Result dt_metadata = detail::tensor::internal::validate_tensor_metadata(inputs.dt);
-  if (!dt_metadata.ok()) return dt_metadata;
-  if (inputs.dt.device != config_.device || inputs.dt.dtype != config_.dtype ||
-      !(inputs.dt.rank == 0 ||
-        (inputs.dt.rank == 1 &&
-         inputs.dt.shape[0] >= static_cast<std::int64_t>(config_.batch_size) &&
-         inputs.dt.strides[0] >= 1))) {
-    return invalid_view("dt must be a configured scalar or batch array");
-  }
+  const Result dt = validate_admittance_dt(config_, inputs.dt);
+  if (!dt.ok()) return dt;
   std::array<ParameterView, 13> entries{};
   std::size_t count = 0;
   append_parameter(&entries, &count, "stiffness_matrix", parameters_.stiffness_matrix);
@@ -2531,6 +2647,7 @@ Result CartesianUnifiedForceAdmittanceController::step(const Inputs& inputs,
                                                                 parameter_status(storage_),
                                                                 state,
                                                                 storage_.command,
+                                                                storage_.command_twist,
                                                                 storage_.status);
   return finish_step(result, config_, storage_);
 }

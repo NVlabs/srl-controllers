@@ -218,7 +218,8 @@
         "per_batch"
       ],
       "modes": [
-        "default"
+        "default",
+        "authority"
       ],
       "dimensions": "documented ControllerConfig bounds",
       "python_test": "controller_api_test.py"

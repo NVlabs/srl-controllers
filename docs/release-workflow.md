@@ -1,4 +1,20 @@
-# Controllers release workflow on main
+# Historical Controllers release scan workflow
+
+The default [CI configuration](../.gitlab-ci.yml) again uses the normal C++
+pipeline: merge requests build a commit-specific CI image, run checks and tests,
+and compile the UR examples. Default-branch and version-tag jobs retain the
+standard documentation, packaging and release workflow. CUDA checks remain
+opt-in.
+
+The former scan-only configuration is retained unchanged in
+[ci/release-scans.gitlab-ci.yml](../ci/release-scans.gitlab-ci.yml) and is **not
+included** in the default pipeline. The mode variables and execution packet below
+describe that inactive configuration; they do not enable scans in the restored
+pipeline. Re-enabling scans requires a separately reviewed configuration change
+and execution authorization. Existing scan evidence keeps its original commit
+identity.
+
+## Original release scan procedure
 
 `main` is the single branch for this release. Library changes,
 NVIDIA License (22 March 2022) preparation, OSS scan profiles, malware scanning and diagnostics belong here.

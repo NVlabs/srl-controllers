@@ -568,7 +568,8 @@ class CartesianAdmittanceExample {
          controllers::write_view(
              twist_previous_signal_, controllers::Device::kCpu, 1, kCartesianDim),
          controllers::write_view(pose_integrator_initialized_, controllers::Device::kCpu, 1),
-         controllers::write_view(twist_integrator_initialized_, controllers::Device::kCpu, 1)}};
+         controllers::write_view(twist_integrator_initialized_, controllers::Device::kCpu, 1)},
+        controllers::write_view(command_twist_, controllers::Device::kCpu, 1, kCartesianDim)};
     admittance_inputs_ = {
         controllers::read_view(external_wrench_, controllers::Device::kCpu, 1, kCartesianDim),
         controllers::read_view(feedforward_wrench_, controllers::Device::kCpu, 1, kCartesianDim),
@@ -601,7 +602,7 @@ class CartesianAdmittanceExample {
       return false;
     }
     const CartesianVector acceleration = map_vector(acceleration_);
-    const CartesianVector desired_twist = map_vector(twist_);
+    const CartesianVector desired_twist = map_vector(command_twist_);
     const CartesianVector pose_offset = map_vector(pose_offset_);
     const Eigen::Matrix4d desired_pose =
         controllers::examples::apply_cartesian_pose_offset(initial_pose_, pose_offset);
@@ -628,6 +629,7 @@ class CartesianAdmittanceExample {
   std::array<double, kCartesianDim> acceleration_{};
   std::array<double, kCartesianDim> pose_offset_{};
   std::array<double, kCartesianDim> twist_{};
+  std::array<double, kCartesianDim> command_twist_{};
   std::array<double, kCartesianDim> pose_previous_signal_{};
   std::array<double, kCartesianDim> twist_previous_signal_{};
   std::array<std::uint8_t, 1> pose_integrator_initialized_{};

@@ -24,6 +24,8 @@ namespace detail {
 namespace tensor {
 namespace internal {
 
+constexpr std::size_t kCartesianJacobiMaxRotations = 360;
+
 template <typename Scalar>
 struct MachineEpsilon;
 
